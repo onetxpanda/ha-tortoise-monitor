@@ -120,7 +120,7 @@ const camName = (ov, c) => (ov && ov.cams[c] && ov.cams[c].name) || c;
 const countsOf = (ov, revCounts) => revCounts || Object.fromEntries(Object.entries(ov.cams).map(([c, v]) => [c, v.counts]));
 
 // ── Routes ────────────────────────────────────────────────────────────────────
-const PAGES = { review: 'Review', outline: 'Pen outline', training: 'Training', results: 'Results', heatmap: 'Heatmap', live: 'Live', servers: 'Training servers', jobs: 'Background jobs', storage: 'Storage' };
+const PAGES = { review: 'Review', dataset: 'Training set', outline: 'Pen outline', training: 'Training', results: 'Results', heatmap: 'Heatmap', live: 'Live', servers: 'Training servers', jobs: 'Background jobs', storage: 'Storage' };
 const JOBS = { collect: 'Collection', label: 'First pass', pass: 'Detector pass' };
 function parseHash() {
   const h = (location.hash || '#review').slice(1);
@@ -176,6 +176,12 @@ function Nav({ route, onPick }) {
   const items = [];
   items.push({ key: 'review', href: '#review', label: 'Review', badge: <Badge cls="acc">{total || ''}</Badge>, needs: total > 0,
     kids: [['#review', 'Both cameras', <Badge>{total || ''}</Badge>], ...all.map(c => [`#review/${c}`, camName(o, c), <Badge>{tr(c) || ''}</Badge>])] });
+  const trainCount = c => {
+    const kc = k[c] || {};
+    return (kc.pos_you || 0) + (kc.neg_you || 0) + (kc.pos_check || 0) + (kc.neg_check || 0) + (kc.neg_event || 0);
+  };
+  items.push({ key: 'dataset', href: `#dataset/${all[0] || ''}`, label: 'Training set',
+    kids: all.map(c => [`#dataset/${c}`, camName(o, c), <Badge>{trainCount(c) || ''}</Badge>]) });
   items.push({ key: 'outline', href: '#outline', label: 'Pen outline', badge: camsOf(o, 'yard').some(c => !o.cams[c].outline) ? <Badge cls="bad">not drawn</Badge> : null, kids: [] });
   const open_ = [...o.runs.running, ...o.runs.proposed, ...o.runs.approved];
   const runLab = r => {
@@ -646,6 +652,109 @@ function Training({ focus }) {
   </>;
 }
 
+// ── Training set browser ──────────────────────────────────────────────────────
+function Dataset({ cam }) {
+  const { ov, loadOv } = useApp();
+  const c = cam || camsOf(ov, 'yard')[0] || camsOf(ov)[0];
+  const [source, setSource] = useState('all');
+  const [label, setLabel] = useState('all');
+  const [sort, setSort] = useState('newest');
+  const [page, setPage] = useState(1);
+  const [st, setSt] = useState(null);
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState('');
+  const load = useCallback((p = page, s = source, l = label, so = sort) => {
+    if (!c) return;
+    api(`api/dataset?cam=${enc(c)}&source=${enc(s)}&label=${enc(l)}&sort=${enc(so)}&page=${p}&limit=48`)
+      .then(d => { setSt(d); setErr(''); })
+      .catch(e => setErr(e.message));
+  }, [c, page, source, label, sort]);
+  useEffect(() => { load(page, source, label, sort); }, [c, page, source, label, sort, load]);
+
+  function setFilter(fn) { setPage(1); fn(); }
+  async function markNotHim(item) {
+    if (busy) return;
+    setBusy(item.file);
+    try {
+      await api('api/review', { file: item.file, verdict: 'none', box: null, cam: c });
+      toast('Marked Not him (human reviewed)');
+      loadOv();
+      load(page, source, label, sort);
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      setBusy('');
+    }
+  }
+
+  if (err) return <><h2>Training set</h2><div className="card"><p className="err">Couldn't load: {err}</p></div></>;
+  if (!st) return <><h2>Training set</h2><p className="mut">Loading…</p></>;
+  const k = st.counts || {};
+  const pager = st.pages > 1 && <div className="row" style={{ justifyContent: 'space-between', margin: '10px 0' }}>
+    <span className="mut">{st.total} frame{st.total === 1 ? '' : 's'} · page {st.page} of {st.pages}</span>
+    <div className="row" style={{ gap: 6 }}>
+      <button disabled={st.page <= 1} onClick={() => setPage(p => Math.max(1, p - 1))}>← Prev</button>
+      <button disabled={st.page >= st.pages} onClick={() => setPage(p => Math.min(st.pages, p + 1))}>Next →</button>
+    </div>
+  </div>;
+  return <>
+    <h2>Training set · {st.camName}</h2>
+    <div className="card">
+      <div className="row" style={{ gap: 10, justifyContent: 'space-between' }}>
+        <div className="row" style={{ gap: 8 }}>
+          <span className="mut" style={{ fontSize: 13 }}>Reviewed:</span>
+          <span className="seg" style={{ marginLeft: 0 }}>
+            <button className={source === 'all' ? 'on' : ''} onClick={() => setFilter(() => setSource('all'))}>All</button>
+            <button className={source === 'human' ? 'on' : ''} onClick={() => setFilter(() => setSource('human'))}>Human ({k.human || 0})</button>
+            <button className={source === 'auto' ? 'on' : ''} onClick={() => setFilter(() => setSource('auto'))}>Auto ({k.auto || 0})</button>
+          </span>
+        </div>
+        <div className="row" style={{ gap: 8 }}>
+          <span className="mut" style={{ fontSize: 13 }}>Label:</span>
+          <span className="seg" style={{ marginLeft: 0 }}>
+            <button className={label === 'all' ? 'on' : ''} onClick={() => setFilter(() => setLabel('all'))}>Training ({k.training || 0})</button>
+            <button className={label === 'pos' ? 'on' : ''} onClick={() => setFilter(() => setLabel('pos'))}>Him ({k.pos || 0})</button>
+            <button className={label === 'neg' ? 'on' : ''} onClick={() => setFilter(() => setLabel('neg'))}>Not him ({k.neg || 0})</button>
+            <button className={label === 'skip' ? 'on' : ''} onClick={() => setFilter(() => setLabel('skip'))}>Skipped ({k.skip || 0})</button>
+            {k.uncertain > 0 && <button className={label === 'uncertain' ? 'on' : ''} onClick={() => setFilter(() => setLabel('uncertain'))}>To review ({k.uncertain})</button>}
+          </span>
+        </div>
+        <select value={sort} onChange={e => setFilter(() => setSort(e.target.value))}>
+          <option value="newest">Newest first</option>
+          <option value="oldest">Oldest first</option>
+        </select>
+      </div>
+    </div>
+    {pager}
+    {st.items.length ? <div className="figs" style={{ marginTop: 10 }}>{st.items.map(it => {
+      const [W, H] = it.size || [16, 9];
+      const labTxt = it.label === 'pos' ? 'Him' : it.label === 'neg' ? 'Not him' : it.label === 'skip' ? 'Skipped' : 'To review';
+      const labCls = it.label === 'pos' ? 'ok' : it.label === 'neg' ? 'bad' : 'acc';
+      return <figure key={it.file} className="card" style={{ padding: 8, margin: 0 }}>
+        <div className="pic" style={{ borderRadius: 6, overflow: 'hidden', cursor: 'pointer' }}
+             onClick={() => { location.hash = `#review/${enc(c)}?first=${enc(it.file)}`; }}>
+          <img loading="lazy" src={`img?f=${enc(it.file)}&w=480`} alt="" />
+          {it.box && <svg viewBox={`0 0 ${W} ${H}`}><rect className="sel" {...R(it.box)} /></svg>}
+        </div>
+        <figcaption style={{ display: 'flex', flexDirection: 'column', gap: 5, padding: '6px 2px 2px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+            <span>{it.when}</span>
+            <span style={{ display: 'flex', gap: 4 }}>
+              <span className={'pill ' + labCls} style={{ fontSize: 11, padding: '0 6px' }}>{labTxt}</span>
+              <span className={'pill' + (it.human ? ' acc' : '')} style={{ fontSize: 11, padding: '0 6px' }}>{it.human ? 'Human' : 'Auto'}</span>
+            </span>
+          </div>
+          <div style={{ display: 'flex', gap: 4, justifyContent: 'flex-end' }}>
+            {it.label !== 'neg' && <button className="no" style={{ padding: '2px 7px', fontSize: 12 }} disabled={!!busy} onClick={() => markNotHim(it)}>Not him</button>}
+            <button style={{ padding: '2px 7px', fontSize: 12 }} onClick={() => { location.hash = `#review/${enc(c)}?first=${enc(it.file)}`; }}>Edit in Review</button>
+          </div>
+        </figcaption>
+      </figure>;
+    })}</div> : <div className="card" style={{ marginTop: 10 }}><p className="mut">No frames match these filters.</p></div>}
+    {pager}
+  </>;
+}
+
 // ── Results ───────────────────────────────────────────────────────────────────
 function Results({ cam }) {
   const { ov, loadOv } = useApp();
@@ -707,7 +816,7 @@ function Results({ cam }) {
         <h3 style={{ margin: 0 }}>Last seen on this camera</h3>
         <div className="row" style={{ gap: 6 }}>
           {st.snapshot_can_train ? <>
-            <button className="bad" disabled={!!busy} onClick={() => feedback('last', 'not_him')}>Not him · add to training</button>
+            <button className="no" disabled={!!busy} onClick={() => feedback('last', 'not_him')}>Not him · add to training</button>
             <button disabled={!!busy} onClick={() => feedback('last', 'review')}>Fix box in Review</button>
           </> : <>
             <span className="mut" style={{ fontSize: 12 }}>No clean raw frame saved</span>
@@ -729,7 +838,7 @@ function Results({ cam }) {
               <span>{f.when}</span>
               <span style={{ display: 'flex', gap: 4 }}>
                 {f.can_train ? <>
-                  <button className="bad" style={{ padding: '2px 7px', fontSize: 12 }} disabled={!!busy} onClick={() => feedback('outside', 'not_him', f.name)}>Not him</button>
+                  <button className="no" style={{ padding: '2px 7px', fontSize: 12 }} disabled={!!busy} onClick={() => feedback('outside', 'not_him', f.name)}>Not him</button>
                   <button style={{ padding: '2px 7px', fontSize: 12 }} disabled={!!busy} onClick={() => feedback('outside', 'review', f.name)}>Fix box</button>
                 </> : <button style={{ padding: '2px 7px', fontSize: 12 }} disabled={!!busy} title="Saved before raw frames were kept — dismiss only" onClick={() => feedback('outside', 'dismiss', f.name)}>Dismiss</button>}
               </span>
@@ -1053,6 +1162,7 @@ function Storage() {
 function Page({ route }) {
   const { page, arg } = route;
   if (page === 'review') return <Review key={arg + ':' + (route.params?.first || '')} cam={arg} first={route.params?.first || ''} />;
+  if (page === 'dataset') return <Dataset key={arg} cam={arg} />;
   if (page === 'outline') return <Outline />;
   if (page === 'training') return <Training key={arg} focus={arg ? +arg : null} />;
   if (page === 'results') return <Results key={arg} cam={arg} />;

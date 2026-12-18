@@ -346,6 +346,76 @@ class Site:
                 "unusable": self.detection.status()["cameras"].get(cam, {}).get("unusable"),
                 "has_snapshot": has_snap, "snapshot_can_train": snap_can_train}
 
+    def dataset_state(self, cam, source="all", label="all", sort="newest", page=1, limit=48):
+        if cam not in config.cameras():
+            raise ValueError("unknown camera")
+        self.F.refresh()
+        c = db.connect()
+        revs = rules.reviews(c)
+        ctx = rules.context(revs, self.F.frames)
+        limit = max(12, min(100, int(limit or 48)))
+        page = max(1, int(page or 1))
+        rows = []
+        counts = {"training": 0, "pos": 0, "neg": 0, "skip": 0, "uncertain": 0, "human": 0, "auto": 0}
+        for x in self.F.frames.values():
+            if x["cam"] != cam:
+                continue
+            rev = revs.get(x["file"])
+            lab, box, src = rules.final(x, rev, ctx)
+            if lab == "unused":
+                continue
+            human = rev is not None
+            if lab in ("pos", "neg"):
+                counts["training"] += 1
+                counts[lab] += 1
+                if human:
+                    counts["human"] += 1
+                else:
+                    counts["auto"] += 1
+            elif lab in ("skip", "uncertain"):
+                counts[lab] += 1
+            if label == "all":
+                if lab not in ("pos", "neg"):
+                    continue
+            elif lab != label:
+                continue
+            if source == "human" and not human:
+                continue
+            if source == "auto" and human:
+                continue
+            rows.append((x, lab, box, src, human))
+        rows.sort(key=lambda r: r[0]["ts"], reverse=(sort != "oldest"))
+        total = len(rows)
+        pages = max(1, (total + limit - 1) // limit)
+        page = min(page, pages)
+        start = (page - 1) * limit
+        items = []
+        for x, lab, box, src, human in rows[start:start + limit]:
+            items.append({
+                "file": x["file"],
+                "ts": x["ts"],
+                "when": when(x["ts"]),
+                "size": x["size"],
+                "label": lab,
+                "box": box,
+                "source": src or ("you" if human else "auto"),
+                "human": human,
+                "score": round(x["m"], 2) if x["m"] is not None else round(x["s"], 2),
+            })
+        return {
+            "cam": cam,
+            "camName": cam_name(cam),
+            "source": source,
+            "label": label,
+            "sort": sort,
+            "page": page,
+            "pages": pages,
+            "limit": limit,
+            "total": total,
+            "counts": counts,
+            "items": items,
+        }
+
     def overview(self):
         self.F.refresh(); c = db.connect(); revs = rules.reviews(c)
         k = rules.counts(self.F.frames, revs)
@@ -405,6 +475,10 @@ class Site:
         routes = {
             "/api/overview": lambda: self.overview(),
             "/api/review": lambda: self.review_state(q.get("cam"), q.get("first")),
+            "/api/dataset": lambda: self.dataset_state(
+                q["cam"], q.get("source", "all"), q.get("label", "all"),
+                q.get("sort", "newest"), int(q.get("page", "1")), int(q.get("limit", "48")),
+            ),
             "/api/outline": lambda: self.outline_state(q["cam"]),
             "/api/runs": lambda: self.runs_state(),
             "/api/results": lambda: self.results_state(q["cam"]),
