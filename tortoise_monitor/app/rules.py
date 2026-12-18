@@ -582,11 +582,12 @@ def dataset(frames, revs, cam, c=None):
             continue
         labelled.append((x, box, src, x["file"] in base_files))
     trained = trained_days(run_in_use, c)
+    all_days = {day_of(t[0]) for t in labelled}
     fixed = db.kv_get(f"testdays:{cam}", None, c)
-    if fixed:
-        tdays = set(fixed["days"])
-    elif len({day_of(t[0]) for t in labelled}) < 3 or len(labelled) < 40:
+    if len(all_days) < 3 or len(labelled) < 40:
         tdays = set()
+    elif fixed and sum(1 for t in labelled if day_of(t[0]) in set(fixed["days"])) <= 0.5 * len(labelled):
+        tdays = set(fixed["days"])
     else:
         allp, alln = diverse([t for t in labelled if t[1]], [t for t in labelled if not t[1]])
         tdays = choose_test_days(allp, alln)
@@ -599,7 +600,7 @@ def dataset(frames, revs, cam, c=None):
     for x, box, src, base in labelled:
         if day_of(x) in tdays:
             continue
-        if run_in_use is not None and not base:
+        if run_in_use is not None and not base and len(labelled) >= 100:
             t = teaches(x, box)
             if t is None:
                 waiting += 1; continue
