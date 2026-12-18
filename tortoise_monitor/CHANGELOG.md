@@ -1,3 +1,6 @@
+## 3.3.1
+- Push live thermal bounding-box center `(x_pct, y_pct, valid)` directly to ESPHome's tracked spot service (`thermal_track_service`, default `esphome.esp32_p4_dev_kit_thermal_track_spot`), with keepalive updates while valid and immediate invalidation when out of view or stale
+
 ## 3.3.0
 - Support `role: thermal` cameras alongside `house` and `yard` cameras, with a separate per-camera dataset and detector model that never mixes with RGB training or overwrites `tortoise_last_place`
 - Collect live thermal frames from Frigate's go2rtc HTTP snapshot endpoint (`go2rtc_url`), gated on `thermal_active_entity == thermal_active_value` (default: `Thermal Master P1`) so lower-resolution fallback sensors aren't collected

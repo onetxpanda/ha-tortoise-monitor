@@ -1,6 +1,6 @@
 name: "Tortoise Monitor"
 description: "Finds the tortoise on the house and yard cameras, tells Home Assistant where he is, and manages the detector's training data and training."
-version: "3.3.0"
+version: "3.3.1"
 slug: "tortoise_monitor"
 url: "https://github.com/onetxpanda/ha-tortoise-monitor"
 init: false
@@ -38,6 +38,7 @@ options:
   sighting_camera_entity: "input_text.tortoise_last_seen_camera"
   thermal_active_entity: "sensor.esp32_p4_dev_kit_thermal_camera_in_use"
   thermal_active_value: "Thermal Master P1"
+  thermal_track_service: "esphome.esp32_p4_dev_kit_thermal_track_spot"
   detect_every_s: 5
   prune_at_percent: 95
   cameras:
@@ -61,6 +62,7 @@ schema:
   sighting_camera_entity: str?
   thermal_active_entity: str?
   thermal_active_value: str?
+  thermal_track_service: str?
   detect_every_s: "int(2,60)"
   prune_at_percent: "int(50,99)"
   cameras:

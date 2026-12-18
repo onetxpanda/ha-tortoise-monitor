@@ -28,6 +28,26 @@ def entity_state(entity_id):
         return None
 
 
+def call_service(service_name, data):
+    """Call a Home Assistant service ('domain.service') through the Supervisor proxy."""
+    if not TOKEN or not service_name or "." not in service_name:
+        return False
+    domain, service = service_name.split(".", 1)
+    url = f"http://supervisor/core/api/services/{urllib.parse.quote(domain)}/{urllib.parse.quote(service)}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(data or {}).encode("utf-8"),
+        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            r.read()
+        return True
+    except Exception:
+        return False
+
+
 def mqtt_service():
     """Broker host, port, username and password, as the Mosquitto add-on publishes them."""
     if not TOKEN:

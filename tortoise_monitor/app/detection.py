@@ -15,7 +15,7 @@ import io, json, os, threading, time
 
 import numpy as np
 
-from . import config, db, rules
+from . import config, db, ha, rules
 from . import paths_worker  # noqa: F401  (puts the shared detector module on the path)
 import tmdetect as D
 
@@ -127,6 +127,9 @@ class Manager:
         self.local = {}
         self.last_seen = db.kv_get("last_seen", None)
         self.location = db.kv_get("location", None)          # {"place": house|out|outside, "since": ts}
+        self._thermal_valid = False
+        self._thermal_pushed_at = 0.0
+        self._thermal_pushed_xy = None
         mqtt.on_press("clear_outside_walls", self.clear_outside_walls)
         threading.Thread(target=self._loop, daemon=True).start()
 
@@ -233,8 +236,10 @@ class Manager:
             cx, cy = t_st["centroid"]
             self.mqtt.state("thermal_position", f"{cx:.1f},{cy:.1f}")
             self.mqtt.attributes("thermal_position", {"x_pct": cx, "y_pct": cy, "score": t_st["score"], "camera": t_cam, "ts": t_st["ts"]})
+            self._push_thermal_spot(cx, cy, True, now)
         elif by_role.get("thermal"):
             self.mqtt.state("thermal_position", "none")
+            self._push_thermal_spot(0.0, 0.0, False, now)
         with self.lock:
             cur = self.location["place"] if self.location else None
             new = "house" if house else "outside" if walls else "out" if house is False and cur != "outside" else cur
@@ -252,6 +257,30 @@ class Manager:
                                                "score": self.last_seen["score"], "detected_by": self.last_seen["source"]})
         srcs = sorted({st["device"] for st in self.cams.values() if st["ts"] and now - st["ts"] < STALE_S and st["device"]})
         self.mqtt.state("detector", "; ".join(srcs) if srcs else "not running")
+
+    def _push_thermal_spot(self, x_pct, y_pct, valid, now):
+        """Notify ESPHome's dynamic tracked spot (throttled keepalive while valid; immediate on transition)."""
+        svc = (config.options().get("thermal_track_service") or "").strip()
+        if not svc:
+            return
+        with self.lock:
+            if valid:
+                moved = (self._thermal_pushed_xy is None or
+                         abs(x_pct - self._thermal_pushed_xy[0]) >= 0.5 or
+                         abs(y_pct - self._thermal_pushed_xy[1]) >= 0.5)
+                if self._thermal_valid and not moved and now - self._thermal_pushed_at < 15.0:
+                    return
+                self._thermal_valid = True
+                self._thermal_pushed_at = now
+                self._thermal_pushed_xy = (x_pct, y_pct)
+            else:
+                if not self._thermal_valid:
+                    return
+                self._thermal_valid = False
+                self._thermal_pushed_at = now
+                self._thermal_pushed_xy = None
+        payload = {"x_pct": float(x_pct), "y_pct": float(y_pct), "valid": bool(valid)}
+        threading.Thread(target=ha.call_service, args=(svc, payload), daemon=True).start()
 
     def set_location(self, place, why):
         """Called with self.lock held."""

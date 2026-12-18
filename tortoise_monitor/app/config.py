@@ -35,6 +35,7 @@ DEFAULTS = {
     # thermal collection gate: only collect thermal frames when this entity has the expected value (e.g. Thermal Master P1)
     "thermal_active_entity": "sensor.esp32_p4_dev_kit_thermal_camera_in_use",
     "thermal_active_value": "Thermal Master P1",
+    "thermal_track_service": "esphome.esp32_p4_dev_kit_thermal_track_spot",
     "detect_every_s": 5,
     "server_port": 8765,
     "advertise_url": "",                                   # how training servers reach this add-on ("" = http://<this host>:server_port)
