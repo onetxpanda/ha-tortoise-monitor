@@ -1,3 +1,6 @@
+## 3.3.2
+- Publish live normalized bounding-box coordinates (`x1_pct`, `y1_pct`, `x2_pct`, `y2_pct`, `cx_pct`, `cy_pct`, `w_pct`, `h_pct`, `valid`, `score`, `camera`, `ts`) for the RGB house camera on `sensor.tortoise_house_box` (and include the same full bounding-box attributes on `sensor.tortoise_thermal_position`) so overlays like Terrapin can anchor live thermal readouts onto Pickle's exact position
+
 ## 3.3.1
 - Push live thermal bounding-box center `(x_pct, y_pct, valid)` directly to ESPHome's tracked spot service (`thermal_track_service`, default `esphome.esp32_p4_dev_kit_thermal_track_spot`), with keepalive updates while valid and immediate invalidation when out of view or stale
 

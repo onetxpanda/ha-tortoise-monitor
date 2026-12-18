@@ -166,10 +166,23 @@ class Manager:
             top = dets[0] if dets and dets[0][0] >= rules.MODEL_YES else None
             poly = rules.outline(cam) if rules.outlined(cam) else None
             place = rules.place(cam, top[1], size, poly) if top else None
-            centroid = (round((top[1][0] + top[1][2]) / 2 / size[0] * 100.0, 2),
-                        round((top[1][1] + top[1][3]) / 2 / size[1] * 100.0, 2)) if (top and is_thermal and size[0] and size[1]) else None
+            box_pct = None
+            if top and size[0] and size[1]:
+                b = top[1]
+                x1 = round(max(0.0, min(100.0, b[0] / size[0] * 100.0)), 2)
+                y1 = round(max(0.0, min(100.0, b[1] / size[1] * 100.0)), 2)
+                x2 = round(max(0.0, min(100.0, b[2] / size[0] * 100.0)), 2)
+                y2 = round(max(0.0, min(100.0, b[3] / size[1] * 100.0)), 2)
+                cx = round((x1 + x2) / 2.0, 2)
+                cy = round((y1 + y2) / 2.0, 2)
+                box_pct = {
+                    "x1_pct": x1, "y1_pct": y1, "x2_pct": x2, "y2_pct": y2,
+                    "cx_pct": cx, "cy_pct": cy,
+                    "w_pct": round(max(0.0, x2 - x1), 2), "h_pct": round(max(0.0, y2 - y1), 2),
+                }
+            centroid = (box_pct["cx_pct"], box_pct["cy_pct"]) if (box_pct and is_thermal) else None
             st.update(source=source, device=device, ts=ts, ms=ms, seen=bool(top), place=place,
-                      score=top[0] if top else None, run=run, centroid=centroid)
+                      score=top[0] if top else None, run=run, centroid=centroid, box_pct=box_pct)
         c = db.connect()
         hour = ts - ts % 3600
         c.execute("INSERT INTO cycles(camera, hour, n, seen, outside) VALUES (?,?,1,?,?) "
@@ -229,16 +242,29 @@ class Manager:
         self.mqtt.state("in_yard", any_seen("yard"))
         self.mqtt.state("outside_walls", walls)
         self.mqtt.state("thermal_seen", any_seen("thermal"))
+        h_hit = next(((c_name, st) for c_name, st in self.cams.items()
+                      if rules.role(c_name) == "house" and st["ts"] and now - st["ts"] < STALE_S and st.get("box_pct")), None)
+        if h_hit:
+            h_cam, h_st = h_hit
+            bp = h_st["box_pct"]
+            self.mqtt.state("house_box", f"{bp['cx_pct']:.1f},{bp['cy_pct']:.1f}")
+            self.mqtt.attributes("house_box", {"valid": True, **bp, "score": h_st["score"], "camera": h_cam, "ts": h_st["ts"]})
+        else:
+            self.mqtt.state("house_box", "none")
+            self.mqtt.attributes("house_box", {"valid": False})
         t_hit = next(((c_name, st) for c_name, st in self.cams.items()
-                      if rules.role(c_name) == "thermal" and st["ts"] and now - st["ts"] < STALE_S and st.get("centroid")), None)
+                      if rules.role(c_name) == "thermal" and st["ts"] and now - st["ts"] < STALE_S and st.get("box_pct")), None)
         if t_hit:
             t_cam, t_st = t_hit
-            cx, cy = t_st["centroid"]
+            bp = t_st["box_pct"]
+            cx, cy = bp["cx_pct"], bp["cy_pct"]
             self.mqtt.state("thermal_position", f"{cx:.1f},{cy:.1f}")
-            self.mqtt.attributes("thermal_position", {"x_pct": cx, "y_pct": cy, "score": t_st["score"], "camera": t_cam, "ts": t_st["ts"]})
+            self.mqtt.attributes("thermal_position", {"valid": True, "x_pct": cx, "y_pct": cy, **bp,
+                                                      "score": t_st["score"], "camera": t_cam, "ts": t_st["ts"]})
             self._push_thermal_spot(cx, cy, True, now)
         elif by_role.get("thermal"):
             self.mqtt.state("thermal_position", "none")
+            self.mqtt.attributes("thermal_position", {"valid": False})
             self._push_thermal_spot(0.0, 0.0, False, now)
         with self.lock:
             cur = self.location["place"] if self.location else None
