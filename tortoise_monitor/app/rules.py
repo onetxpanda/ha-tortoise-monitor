@@ -312,17 +312,14 @@ def context(revs, frames):
 
 
 def final(x, rev, ctx=None):
-    """(label, box, source): label pos/neg/uncertain/skip/unused; source you/check."""
+    """(label, box, source): label pos/neg/uncertain/skip/unused; source you.
+    Only human-reviewed frames enter the training set; auto-labelled frames are ignored."""
     if rev:
         if rev["verdict"] == "tortoise":
             return "pos", json.loads(rev["box"]), "you"
         if rev["verdict"] == "none":
             return "neg", None, "you"
         return "skip", None, "you"
-    if x["label"] == "him":
-        return "pos", x["info"], "check"
-    if x["label"] == "not":
-        return "neg", None, "event" if x.get("event") and "where" in x else "check"
     if x["label"] == "ask":
         return "uncertain", None, None
     return "unused", None, None
