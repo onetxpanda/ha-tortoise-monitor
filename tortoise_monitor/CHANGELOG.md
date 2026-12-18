@@ -1,3 +1,6 @@
+## 3.3.3
+- Fall back to Home Assistant's `camera_proxy` API (`camera.<name>`) for thermal frame collection when `go2rtc`'s `/api/frame.jpeg` fails on H.264-only RTSP streams
+
 ## 3.3.2
 - Publish live normalized bounding-box coordinates (`x1_pct`, `y1_pct`, `x2_pct`, `y2_pct`, `cx_pct`, `cy_pct`, `w_pct`, `h_pct`, `valid`, `score`, `camera`, `ts`) for the RGB house camera on `sensor.tortoise_house_box` (and include the same full bounding-box attributes on `sensor.tortoise_thermal_position`) so overlays like Terrapin can anchor live thermal readouts onto Pickle's exact position
 

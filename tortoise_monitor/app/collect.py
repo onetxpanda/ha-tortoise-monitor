@@ -181,8 +181,11 @@ def collect_thermal_once(log=print):
             ts = time.time()
             url = f"{base}/api/frame.jpeg?src={cam}"
             try:
-                with urllib.request.urlopen(url, timeout=15) as r:
-                    data = r.read()
+                try:
+                    with urllib.request.urlopen(url, timeout=15) as r:
+                        data = r.read()
+                except Exception:
+                    data = ha.camera_snapshot(f"camera.{cam}", timeout=15) or b""
                 if len(data) >= 1500 and data.startswith(b"\xff\xd8"):
                     day = rules.local(ts).strftime("%Y-%m-%d")
                     rel = f"{cam}/{day}/{cam}-{int(ts)}.jpg"

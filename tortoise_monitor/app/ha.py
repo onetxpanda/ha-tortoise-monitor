@@ -28,6 +28,16 @@ def entity_state(entity_id):
         return None
 
 
+def camera_snapshot(entity_id, timeout=15):
+    """Fetch raw JPEG bytes from Home Assistant's camera_proxy API, or None."""
+    if not TOKEN or not entity_id:
+        return None
+    url = f"http://supervisor/core/api/camera_proxy/{urllib.parse.quote(entity_id)}"
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {TOKEN}"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
 def call_service(service_name, data):
     """Call a Home Assistant service ('domain.service') through the Supervisor proxy."""
     if not TOKEN or not service_name or "." not in service_name:
