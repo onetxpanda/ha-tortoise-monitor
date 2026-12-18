@@ -1,6 +1,6 @@
 name: "Tortoise Monitor"
 description: "Finds the tortoise on the house and yard cameras, tells Home Assistant where he is, and manages the detector's training data and training."
-version: "3.3.3"
+version: "3.3.4"
 slug: "tortoise_monitor"
 url: "https://github.com/onetxpanda/ha-tortoise-monitor"
 init: false
@@ -70,3 +70,4 @@ schema:
       role: "list(yard|house|thermal)"
       collect_every_s: "int(10,3600)"
       imgsz: "int(320,1280)"
+      exclude_zones: str?

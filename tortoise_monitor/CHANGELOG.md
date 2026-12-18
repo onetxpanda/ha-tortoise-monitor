@@ -1,3 +1,6 @@
+## 3.3.4
+- Add per-camera `exclude_zones` (JSON list of `[x1, y1, x2, y2]` percent rectangles and/or `[[x, y], ...]` percent polygons) for thermal spot sampling so occluded areas like the UV lamp fixture and hanging chain are automatically avoided (shifting to the nearest unobstructed shell pixel or marking `valid: false` if fully occluded)
+
 ## 3.3.3
 - Fall back to Home Assistant's `camera_proxy` API (`camera.<name>`) for thermal frame collection when `go2rtc`'s `/api/frame.jpeg` fails on H.264-only RTSP streams
 

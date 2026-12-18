@@ -47,6 +47,58 @@ def frame_size(cam):
     return (2688, 1512) if rl == "yard" else (256, 192) if rl == "thermal" else (2560, 1440)
 
 
+def _parse_exclude_zones(raw):
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return []
+    return raw if isinstance(raw, list) else []
+
+
+def _point_in_zone(x, y, zone):
+    """zone is [x1, y1, x2, y2] (percent rect) or [[x, y], ...] (percent polygon)."""
+    if not isinstance(zone, list) or not zone:
+        return False
+    if isinstance(zone[0], (int, float)) and len(zone) == 4:
+        return zone[0] <= x <= zone[2] and zone[1] <= y <= zone[3]
+    inside = False
+    n = len(zone)
+    if n < 3:
+        return False
+    j = n - 1
+    for i in range(n):
+        xi, yi = zone[i][0], zone[i][1]
+        xj, yj = zone[j][0], zone[j][1]
+        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-9) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _pick_thermal_spot(bp, zones):
+    """Pick (x_pct, y_pct) inside the tortoise box avoiding excluded zones (e.g. UV lamp/chain).
+    Returns center if unobstructed, else nearest unobstructed point in inner 60% of box, or None."""
+    cx, cy = bp["cx_pct"], bp["cy_pct"]
+    if not zones or not any(_point_in_zone(cx, cy, z) for z in zones):
+        return cx, cy
+    best, best_d2 = None, 1e9
+    rx, ry = bp["w_pct"] * 0.30, bp["h_pct"] * 0.30
+    for iy in range(-3, 4):
+        for ix in range(-3, 4):
+            px = cx + (ix / 3.0) * rx
+            py = cy + (iy / 3.0) * ry
+            if any(_point_in_zone(px, py, z) for z in zones):
+                continue
+            d2 = (px - cx) ** 2 + (py - cy) ** 2
+            if d2 < best_d2:
+                best_d2 = d2
+                best = (round(px, 2), round(py, 2))
+    return best
+
+
 def snapshot_jpeg(rgb, cam, box_frame, size, poly):
     """The frame he was last seen in, with the pen outline and his box drawn."""
     from PIL import Image, ImageDraw
@@ -257,11 +309,21 @@ class Manager:
         if t_hit:
             t_cam, t_st = t_hit
             bp = t_st["box_pct"]
-            cx, cy = bp["cx_pct"], bp["cy_pct"]
-            self.mqtt.state("thermal_position", f"{cx:.1f},{cy:.1f}")
-            self.mqtt.attributes("thermal_position", {"valid": True, "x_pct": cx, "y_pct": cy, **bp,
-                                                      "score": t_st["score"], "camera": t_cam, "ts": t_st["ts"]})
-            self._push_thermal_spot(cx, cy, True, now)
+            zones = _parse_exclude_zones((config.cameras().get(t_cam) or {}).get("exclude_zones"))
+            spot = _pick_thermal_spot(bp, zones)
+            if spot is not None:
+                sx, sy = spot
+                shifted = (sx != bp["cx_pct"] or sy != bp["cy_pct"])
+                self.mqtt.state("thermal_position", f"{sx:.1f},{sy:.1f}")
+                self.mqtt.attributes("thermal_position", {"valid": True, "x_pct": sx, "y_pct": sy, **bp,
+                                                          "spot_shifted": shifted, "spot_occluded": False,
+                                                          "score": t_st["score"], "camera": t_cam, "ts": t_st["ts"]})
+                self._push_thermal_spot(sx, sy, True, now)
+            else:
+                self.mqtt.state("thermal_position", "occluded")
+                self.mqtt.attributes("thermal_position", {"valid": False, **bp, "spot_occluded": True,
+                                                          "score": t_st["score"], "camera": t_cam, "ts": t_st["ts"]})
+                self._push_thermal_spot(0.0, 0.0, False, now)
         elif by_role.get("thermal"):
             self.mqtt.state("thermal_position", "none")
             self.mqtt.attributes("thermal_position", {"valid": False})
