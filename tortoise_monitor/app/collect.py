@@ -13,7 +13,7 @@ each in the database. Already-saved frames are skipped."""
 import json, os, threading, time, urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-from . import config, db, rules
+from . import config, db, ha, rules
 
 WINDOW = int(23.5 * 3600)
 SETTLE = 120               # the newest 2 minutes may still be being written
@@ -100,6 +100,8 @@ def run_once(log=print):
         after = int(now) - EVENT_DAYS * 86400
         jobs, snaps = [], []
         for cam, cc in config.cameras().items():
+            if cc.get("role") == "thermal":
+                continue
             events = _get(f"/events?cameras={cam}&after={after}&limit=10000&include_thumbnails=0")
             for e in events:
                 if e.get("end_time") is None:
@@ -143,3 +145,54 @@ def run_once(log=print):
     finally:
         state.update(running=False, last_end=time.time(), last_counts=counts)
         _lock.release()
+
+
+_thermal_lock = threading.Lock()
+_thermal_last: dict[str, float] = {}
+_thermal_skip_logged = 0.0
+
+
+def collect_thermal_once(log=print):
+    """Grab one live JPEG per due thermal camera from Frigate's go2rtc HTTP API,
+    gated on thermal_active_entity == thermal_active_value when configured."""
+    cams = {k: v for k, v in config.cameras().items() if v.get("role") == "thermal"}
+    if not cams:
+        return
+    if not _thermal_lock.acquire(blocking=False):
+        return
+    global _thermal_skip_logged
+    try:
+        now = time.time()
+        due = [k for k, cc in cams.items() if now - _thermal_last.get(k, 0.0) >= int(cc.get("collect_every_s", 60))]
+        if not due:
+            return
+        o = config.options()
+        gate_ent = (o.get("thermal_active_entity") or "").strip()
+        gate_val = (o.get("thermal_active_value") or "").strip()
+        if gate_ent and gate_val:
+            cur = ha.entity_state(gate_ent)
+            if cur != gate_val:
+                if now - _thermal_skip_logged >= 3600:
+                    _thermal_skip_logged = now
+                    log(f"thermal collection: skipped ({gate_ent}={cur!r}, waiting for {gate_val!r})")
+                return
+        base = (o.get("go2rtc_url") or "http://ccab4aaf-frigate-fa:1984").rstrip("/")
+        for cam in due:
+            ts = time.time()
+            url = f"{base}/api/frame.jpeg?src={cam}"
+            try:
+                with urllib.request.urlopen(url, timeout=15) as r:
+                    data = r.read()
+                if len(data) >= 1500 and data.startswith(b"\xff\xd8"):
+                    day = rules.local(ts).strftime("%Y-%m-%d")
+                    rel = f"{cam}/{day}/{cam}-{int(ts)}.jpg"
+                    store(rel, data, {"camera": cam, "ts": float(int(ts)), "source": "continuous"})
+                    _thermal_last[cam] = ts
+                else:
+                    _thermal_last[cam] = ts
+                    log(f"thermal collection {cam}: unusable frame ({len(data)} bytes)")
+            except Exception as e:
+                _thermal_last[cam] = ts
+                log(f"thermal collection {cam}: {e}")
+    finally:
+        _thermal_lock.release()

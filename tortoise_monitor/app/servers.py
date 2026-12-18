@@ -263,7 +263,7 @@ def label_targets(c):
     middles = {v[len(v) // 2] for v in mid.values()}
     return [r for r in c.execute("SELECT f.file, f.camera, f.source, f.ts FROM frames f WHERE f.deleted IS NULL AND NOT EXISTS"
                                  " (SELECT 1 FROM owl o WHERE o.file=f.file AND o.mode='full') ORDER BY f.ts DESC")
-            if r["file"] in at_check or r["source"] == "event_snapshot" or r["file"] in middles]
+            if rules.role(r["camera"]) != "thermal" and (r["file"] in at_check or r["source"] == "event_snapshot" or r["file"] in middles)]
 
 
 def make_label_jobs(F):
@@ -310,7 +310,8 @@ def propose_runs(F):
         k = rules.dataset(F.frames, revs, cam)[1]
         last = c.execute("SELECT counts FROM runs WHERE camera=? ORDER BY id DESC LIMIT 1", (cam,)).fetchone()
         if last is None or k["in_use_run"] is None:
-            due = last is None and k["pos"] >= 150
+            min_pos = 50 if rules.role(cam) == "thermal" else 150
+            due = last is None and k["pos"] >= min_pos
         else:
             lk = json.loads(last["counts"] or "{}")
             before = lk.get("new", 0) if lk.get("in_use_run") == k["in_use_run"] else 0

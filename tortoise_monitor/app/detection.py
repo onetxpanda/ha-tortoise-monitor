@@ -41,7 +41,10 @@ def model_files(run):
 def frame_size(cam):
     c = db.connect()
     r = c.execute("SELECT w, h FROM frames WHERE camera=? AND source='continuous' AND w IS NOT NULL ORDER BY ts DESC LIMIT 1", (cam,)).fetchone()
-    return (r["w"], r["h"]) if r else (2688, 1512) if rules.role(cam) == "yard" else (2560, 1440)
+    if r:
+        return (r["w"], r["h"])
+    rl = rules.role(cam)
+    return (2688, 1512) if rl == "yard" else (256, 192) if rl == "thermal" else (2560, 1440)
 
 
 def snapshot_jpeg(rgb, cam, box_frame, size, poly):
@@ -155,11 +158,15 @@ class Manager:
             if log_it:
                 self.log(f"detection {cam}: frame not used ({unusable}); no answer")
             return
+        is_thermal = rules.role(cam) == "thermal"
         with self.lock:
             top = dets[0] if dets and dets[0][0] >= rules.MODEL_YES else None
             poly = rules.outline(cam) if rules.outlined(cam) else None
             place = rules.place(cam, top[1], size, poly) if top else None
-            st.update(source=source, device=device, ts=ts, ms=ms, seen=bool(top), place=place, score=top[0] if top else None, run=run)
+            centroid = (round((top[1][0] + top[1][2]) / 2 / size[0] * 100.0, 2),
+                        round((top[1][1] + top[1][3]) / 2 / size[1] * 100.0, 2)) if (top and is_thermal and size[0] and size[1]) else None
+            st.update(source=source, device=device, ts=ts, ms=ms, seen=bool(top), place=place,
+                      score=top[0] if top else None, run=run, centroid=centroid)
         c = db.connect()
         hour = ts - ts % 3600
         c.execute("INSERT INTO cycles(camera, hour, n, seen, outside) VALUES (?,?,1,?,?) "
@@ -169,8 +176,9 @@ class Manager:
             fx, fy = rules.foot(top[1], size)
             c.execute("INSERT INTO detections(camera, ts, run, source, score, box, w, h, fx, fy, place) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                       (cam, ts, run, source, top[0], json.dumps(top[1]), size[0], size[1], fx, fy, place))
-            self.last_seen = {"ts": ts, "camera": cam, "place": place, "score": top[0], "source": source}
-            db.kv_set("last_seen", self.last_seen, c)
+            if not is_thermal:
+                self.last_seen = {"ts": ts, "camera": cam, "place": place, "score": top[0], "source": source}
+                db.kv_set("last_seen", self.last_seen, c)
         c.commit()
         self.publish()
         if top and (place != st["snap_place"] or ts - st["snap_ts"] >= SNAP_EVERY_S):
@@ -186,11 +194,13 @@ class Manager:
                 self.log(f"snapshot {cam}: {e}")
             if rgb is not None:
                 jp = snapshot_jpeg(rgb, cam, top[1], size, poly)
-                for name in (f"{cam}.jpg", "last.jpg"):
+                targets = (f"{cam}.jpg",) if is_thermal else (f"{cam}.jpg", "last.jpg")
+                for name in targets:
                     with open(os.path.join(config.LIVE, name + ".part"), "wb") as f:
                         f.write(jp)
                     os.replace(os.path.join(config.LIVE, name + ".part"), os.path.join(config.LIVE, name))
-                self.mqtt.image("last_location", jp)
+                if not is_thermal:
+                    self.mqtt.image("last_location", jp)
                 st["snap_ts"], st["snap_place"] = ts, place
                 if place == "outside":                   # kept for the Results page (the newest 200)
                     d = os.path.join(config.LIVE, "outside"); os.makedirs(d, exist_ok=True)
@@ -215,6 +225,16 @@ class Manager:
         self.mqtt.state("in_house", house)
         self.mqtt.state("in_yard", any_seen("yard"))
         self.mqtt.state("outside_walls", walls)
+        self.mqtt.state("thermal_seen", any_seen("thermal"))
+        t_hit = next(((c_name, st) for c_name, st in self.cams.items()
+                      if rules.role(c_name) == "thermal" and st["ts"] and now - st["ts"] < STALE_S and st.get("centroid")), None)
+        if t_hit:
+            t_cam, t_st = t_hit
+            cx, cy = t_st["centroid"]
+            self.mqtt.state("thermal_position", f"{cx:.1f},{cy:.1f}")
+            self.mqtt.attributes("thermal_position", {"x_pct": cx, "y_pct": cy, "score": t_st["score"], "camera": t_cam, "ts": t_st["ts"]})
+        elif by_role.get("thermal"):
+            self.mqtt.state("thermal_position", "none")
         with self.lock:
             cur = self.location["place"] if self.location else None
             new = "house" if house else "outside" if walls else "out" if house is False and cur != "outside" else cur

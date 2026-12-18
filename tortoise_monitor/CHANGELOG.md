@@ -1,3 +1,9 @@
+## 3.3.0
+- Support `role: thermal` cameras alongside `house` and `yard` cameras, with a separate per-camera dataset and detector model that never mixes with RGB training or overwrites `tortoise_last_place`
+- Collect live thermal frames from Frigate's go2rtc HTTP snapshot endpoint (`go2rtc_url`), gated on `thermal_active_entity == thermal_active_value` (default: `Thermal Master P1`) so lower-resolution fallback sensors aren't collected
+- Auto-label thermal frames as verified negatives when the RGB house camera confirms he is out of his house, and queue in-house frames into Review (proposing the first thermal training run at 50 positives)
+- Publish live thermal detections to Home Assistant over MQTT as `binary_sensor.tortoise_thermal_seen` and `sensor.tortoise_thermal_position` (with `x_pct` and `y_pct` centroid attributes)
+
 ## 3.2.2
 - The house camera's heatmap shows the centre of his box. It showed the bottom centre (his feet), which lands on the lower edge of the picture whenever his box reaches it. The yard heatmap still shows his feet, the point the walls are judged by. Days already recorded are shown the new way too
 

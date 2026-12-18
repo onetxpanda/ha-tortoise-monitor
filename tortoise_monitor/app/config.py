@@ -21,6 +21,7 @@ WEB = os.path.join(HERE, "web")
 
 DEFAULTS = {
     "frigate_url": "http://ccab4aaf-frigate-fa:5000",      # Frigate's API (the Frigate add-on's internal name)
+    "go2rtc_url": "http://ccab4aaf-frigate-fa:1984",       # Frigate's go2rtc HTTP API (live snapshots for thermal cameras)
     "restream_url": "rtsp://ccab4aaf-frigate-fa:8554",     # Frigate's restream, for detection in this add-on
     "server_restream_url": "",                             # the same for training servers ("" = rtsp://<this host>:8554)
     "cameras": [
@@ -31,12 +32,15 @@ DEFAULTS = {
     "check_entity": "input_datetime.tortoise_vision_last_check",      # set at every check that got an answer
     "sighting_entity": "input_datetime.tortoise_last_seen",           # set when a check saw him
     "sighting_camera_entity": "input_text.tortoise_last_seen_camera", # "House camera" / "Yard camera"
+    # thermal collection gate: only collect thermal frames when this entity has the expected value (e.g. Thermal Master P1)
+    "thermal_active_entity": "sensor.esp32_p4_dev_kit_thermal_camera_in_use",
+    "thermal_active_value": "Thermal Master P1",
     "detect_every_s": 5,
     "server_port": 8765,
     "advertise_url": "",                                   # how training servers reach this add-on ("" = http://<this host>:server_port)
     "prune_at_percent": 95,
 }
-ROLES = {"yard": "the yard", "house": "his house"}
+ROLES = {"yard": "the yard", "house": "his house", "thermal": "thermal"}
 
 
 def options():

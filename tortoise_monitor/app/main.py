@@ -53,6 +53,8 @@ class Scheduler:
                         logger("collect")("skipped: the disk is over the limit even after deleting what can be lost")
                     else:
                         self.spawn(lambda: collect.run_once(logger("collect")))
+                if self.due("thermal_collect", 15) and self.enabled("collect") and not retention.state["collection_paused"]:
+                    self.spawn(lambda: collect.collect_thermal_once(logger("collect")))
                 if self.due("pass", 3600, 1800) and self.enabled("pass") and not passes.state["running"]:
                     self.spawn(lambda: passes.run_once(logger("pass"), 900))
                 if self.due("label", 60) and self.enabled("label"):

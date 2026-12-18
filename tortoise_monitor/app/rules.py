@@ -104,14 +104,18 @@ def outline(cam, c=None):
 
 
 def place(cam, box, size, poly):
-    if role(cam) == "house":
+    r = role(cam)
+    if r == "house":
         return "house"
+    if r == "thermal":
+        return "thermal"
     if not poly:
         return "yard"
     return "pen" if inside(foot(box, size), poly) else "outside"
 
 
-PLACE_TEXT = {"house": "in his house", "pen": "inside the pen walls", "outside": "outside the pen walls", "yard": "in the yard"}
+PLACE_TEXT = {"house": "in his house", "pen": "inside the pen walls", "outside": "outside the pen walls",
+              "yard": "in the yard", "thermal": "in his house (thermal)"}
 
 
 # ---------------- frames, with their boxes and their safety check ----------------
@@ -188,7 +192,8 @@ def build(c):
     at_check = check_frames(c, idx)
     cams = config.cameras()
     houses = [k for k in cams if cams[k].get("role", "yard") == "house"]
-    yards = [k for k in cams if cams[k].get("role", "yard") != "house"]
+    yards = [k for k in cams if cams[k].get("role", "yard") == "yard"]
+    thermals = {k for k in cams if cams[k].get("role") == "thermal"}
 
     def seen(cams_, ts):
         q = ",".join("?" * len(cams_))
@@ -199,7 +204,9 @@ def build(c):
         q = ",".join("?" * len(cams_)); h = ts - ts % 3600
         return bool(cams_) and c.execute(f"SELECT 1 FROM cycles WHERE camera IN ({q}) AND hour=? AND n > 0 LIMIT 1", (*cams_, h)).fetchone() is not None
     frames = {}
-    for f, dets in owl.items():
+    all_files = list(owl.keys()) + [f for f, r in idx.items() if r["camera"] in thermals and f not in owl]
+    for f in all_files:
+        dets = owl.get(f, [])
         r = idx.get(f)
         if not r:
             continue
@@ -225,7 +232,9 @@ def build(c):
         x = {"file": f, "cam": r["camera"], "ts": r["ts"], "snap": snap, "size": [r["w"], r["h"]],
              "cands": cands[:4], "s": s, "obox": obox, "m": m, "mbox": mbox, "check": check,
              "event": r["event_id"] if r["source"] in ("event", "event_snapshot") else None, "flabel": r["frigate_label"]}
-        if x["event"] and not (role(r["camera"]) == "house" and r["frigate_label"] == "cat"):
+        if r["camera"] in thermals:
+            x["house_seen"] = (True if seen(houses, r["ts"]) else False if answered(houses, r["ts"]) else None)
+        elif x["event"] and not (role(r["camera"]) == "house" and r["frigate_label"] == "cat"):
             x["where"] = ("house" if seen(houses, r["ts"]) else "yard" if seen(yards, r["ts"])
                           else "away" if answered(houses, r["ts"]) else None)
         x["label"], x["info"] = check_label(x)
@@ -246,6 +255,15 @@ def check_label(x):
     ck = x["check"]
     strong = x["s"] >= POS or (x["m"] is not None and x["m"] >= MODEL_YES)
     some = x["s"] >= NEG or (x["m"] is not None and x["m"] >= MODEL_SHOW)
+    if role(x["cam"]) == "thermal":
+        in_house = x.get("house_seen")
+        if in_house is None and ck is not None:
+            in_house = ck["house_in"]
+        if in_house is False:
+            return ("ask", "thermal_out_box") if strong else ("not", None)
+        if x["m"] is not None and x["m"] >= MODEL_YES and x["mbox"]:
+            return ("him", x["mbox"])
+        return ("ask", "thermal_review")
     if "where" in x:                                 # a Frigate event (not the house camera's "cat": that's him)
         if x["m"] is None:
             return None, None                        # the detector in use hasn't looked at it yet
@@ -276,6 +294,8 @@ def why(x):
         "outside": "The safety check says he's outside the pen walls",
         "snapshot": f"Frigate event snapshot: possible match ({max(x['s'], x['m'] or 0):.2f})",
         "event_box": f"Frigate event ({x.get('flabel') or 'something'}): something here looks like him ({max(x['s'], x['m'] or 0):.2f})",
+        "thermal_review": "Thermal frame while Pickle may be in his house: drag a box on him (or mark Not him)",
+        "thermal_out_box": f"House camera says he's out, but thermal detector saw something ({x['m'] or 0:.2f})",
     }.get(x["info"] if x["label"] == "ask" else "", "")
 
 

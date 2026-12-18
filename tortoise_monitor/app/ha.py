@@ -18,6 +18,16 @@ def available():
     return bool(TOKEN)
 
 
+def entity_state(entity_id):
+    """Read a Home Assistant entity's current state string, or None."""
+    if not TOKEN or not entity_id:
+        return None
+    try:
+        return _get(f"http://supervisor/core/api/states/{urllib.parse.quote(entity_id)}", timeout=10).get("state")
+    except Exception:
+        return None
+
+
 def mqtt_service():
     """Broker host, port, username and password, as the Mosquitto add-on publishes them."""
     if not TOKEN:
