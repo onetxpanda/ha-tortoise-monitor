@@ -1,6 +1,6 @@
 """The add-on's page, through Home Assistant's ingress (Home Assistant does
 the login). All paths are relative: ingress serves the page under a prefix."""
-import io, json, os, re, threading, time, traceback
+import io, json, os, re, shutil, threading, time, traceback
 from datetime import datetime, timedelta
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
@@ -209,6 +209,112 @@ class Site:
                 "servers": [{"name": s["name"], "online": s["online"], "gpus": len((s["info"] or {}).get("gpus") or [])} for s in ss],
                 "tests": tests}
 
+    def _nearest_clean_frame(self, c, cam, ts, window=30.0):
+        if ts is None:
+            return None
+        r = c.execute(
+            "SELECT file FROM frames WHERE camera=? AND deleted IS NULL AND ts BETWEEN ? AND ? "
+            "ORDER BY ABS(ts - ?) LIMIT 1",
+            (cam, ts - window, ts + window, ts),
+        ).fetchone()
+        return r["file"] if r else None
+
+    def _result_meta(self, c, cam, kind, name=None):
+        if kind == "outside":
+            if not name or not re.fullmatch(r"[\w.\-]+\.jpg", name) or not name.startswith(cam + "-"):
+                raise ValueError("bad outside snapshot name")
+            ts = float(name[len(cam) + 1:-4])
+            raw_jpg = os.path.join(config.LIVE, "outside", "raw", name)
+            raw_meta = os.path.join(config.LIVE, "outside", "raw", name[:-4] + ".json")
+        elif kind == "last":
+            raw_jpg = os.path.join(config.LIVE, "raw", f"{cam}.jpg")
+            raw_meta = os.path.join(config.LIVE, "raw", f"{cam}.json")
+            ts = None
+        else:
+            raise ValueError("bad kind")
+        meta = None
+        if os.path.exists(raw_meta):
+            try:
+                with open(raw_meta) as f:
+                    meta = json.load(f)
+                ts = meta.get("ts", ts)
+            except Exception:
+                meta = None
+        if meta is None:
+            if ts is not None:
+                r = c.execute(
+                    "SELECT ts, run, score, box, w, h FROM detections WHERE camera=? AND ts BETWEEN ? AND ? "
+                    "ORDER BY ABS(ts - ?) LIMIT 1",
+                    (cam, ts - 5.0, ts + 5.0, ts),
+                ).fetchone()
+            else:
+                r = c.execute(
+                    "SELECT ts, run, score, box, w, h FROM detections WHERE camera=? ORDER BY ts DESC LIMIT 1",
+                    (cam,),
+                ).fetchone()
+            if r:
+                ts = r["ts"]
+                meta = {"ts": r["ts"], "run": r["run"], "score": r["score"],
+                        "box": json.loads(r["box"]) if r["box"] else None,
+                        "det_w": r["w"], "det_h": r["h"]}
+        return ts, raw_jpg, raw_meta, meta
+
+    def _import_result_frame(self, c, cam, kind, name=None):
+        ts, raw_jpg, _raw_meta, meta = self._result_meta(c, cam, kind, name)
+        box = meta.get("box") if meta else None
+        if os.path.exists(raw_jpg):
+            ts_val = ts or time.time()
+            rel = f"{cam}/results/{name}" if kind == "outside" else f"{cam}/results/{cam}-{ts_val:.0f}.jpg"
+            dst = os.path.join(config.FRAMES, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if not os.path.exists(dst):
+                shutil.copy2(raw_jpg, dst + ".part")
+                os.replace(dst + ".part", dst)
+            with Image.open(dst) as im:
+                w, h = im.size
+            sz = os.path.getsize(dst)
+            c.execute(
+                "INSERT OR IGNORE INTO frames(file, camera, ts, source, w, h, bytes, added) VALUES (?,?,?,?,?,?,?,?)",
+                (rel, cam, ts_val, "result", w, h, sz, time.time()),
+            )
+            c.execute("UPDATE frames SET deleted=NULL, deleted_why=NULL WHERE file=?", (rel,))
+            scaled_box = None
+            if box and len(box) == 4:
+                dw = (meta.get("det_w") or w) if meta else w
+                dh = (meta.get("det_h") or h) if meta else h
+                sx, sy = (w / dw if dw else 1.0), (h / dh if dh else 1.0)
+                scaled_box = [round(box[0] * sx, 1), round(box[1] * sy, 1), round(box[2] * sx, 1), round(box[3] * sy, 1)]
+                run_id = (meta.get("run") if meta else None) or (db.kv_get(f"model:{cam}", None, c) or {}).get("run")
+                score = float(meta.get("score") or 0.5) if meta else 0.5
+                if run_id is not None:
+                    c.execute(
+                        "INSERT OR REPLACE INTO preds(file, run, dets, at) VALUES (?,?,?,?)",
+                        (rel, int(run_id), json.dumps([[score, scaled_box]]), time.time()),
+                    )
+            return rel, scaled_box
+        existing = self._nearest_clean_frame(c, cam, ts)
+        if not existing:
+            raise ValueError("No clean unannotated frame available for this snapshot")
+        return existing, box
+
+    def _remove_result_files(self, cam, kind, name=None):
+        paths = []
+        if kind == "outside":
+            if not name or not re.fullmatch(r"[\w.\-]+\.jpg", name) or not name.startswith(cam + "-"):
+                raise ValueError("bad outside snapshot name")
+            d = os.path.join(config.LIVE, "outside")
+            paths = [os.path.join(d, name), os.path.join(d, "raw", name), os.path.join(d, "raw", name[:-4] + ".json")]
+        elif kind == "last":
+            paths = [os.path.join(config.LIVE, f"{cam}.jpg"),
+                     os.path.join(config.LIVE, "raw", f"{cam}.jpg"),
+                     os.path.join(config.LIVE, "raw", f"{cam}.json")]
+        for p in paths:
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+
     def results_state(self, cam):
         c = db.connect(); now = time.time()
         first = now - 86400; first -= first % 3600
@@ -221,13 +327,24 @@ class Site:
         outs = []
         d = os.path.join(config.LIVE, "outside")
         if os.path.isdir(d):
-            for name in sorted(os.listdir(d), reverse=True)[:60]:
-                if name.startswith(cam + "-"):
-                    ts = float(name[len(cam) + 1:-4]); outs.append({"name": name, "when": when(ts)})
+            names = [n for n in sorted(os.listdir(d), reverse=True) if n.endswith(".jpg") and n.startswith(cam + "-")][:60]
+            for name in names:
+                ts = float(name[len(cam) + 1:-4])
+                has_raw = os.path.exists(os.path.join(d, "raw", name))
+                can_train = has_raw or (self._nearest_clean_frame(c, cam, ts) is not None)
+                outs.append({"name": name, "when": when(ts), "can_train": can_train})
+        has_snap = os.path.exists(os.path.join(config.LIVE, f"{cam}.jpg"))
+        snap_can_train = False
+        if has_snap:
+            if os.path.exists(os.path.join(config.LIVE, "raw", f"{cam}.jpg")):
+                snap_can_train = True
+            else:
+                r = c.execute("SELECT ts FROM detections WHERE camera=? ORDER BY ts DESC LIMIT 1", (cam,)).fetchone()
+                snap_can_train = r is not None and (self._nearest_clean_frame(c, cam, r["ts"]) is not None)
         return {"cam": cam, "camName": cam_name(cam), "role": rules.role(cam), "model": db.kv_get(f"model:{cam}", None, c),
                 "outline": bool(rules.outline(cam, c)), "hours": hours, "outside": outs,
                 "unusable": self.detection.status()["cameras"].get(cam, {}).get("unusable"),
-                "has_snapshot": os.path.exists(os.path.join(config.LIVE, f"{cam}.jpg"))}
+                "has_snapshot": has_snap, "snapshot_can_train": snap_can_train}
 
     def overview(self):
         self.F.refresh(); c = db.connect(); revs = rules.reviews(c)
@@ -363,6 +480,44 @@ class Site:
             hist = db.kv_get("outline_history", [], c); hist.append({"cam": cam, "poly": poly, "at": time.time()})
             db.kv_set("outline_history", hist[-50:], c); c.commit()
             return h.send(200, self.outline_state(cam))
+        if p == "/api/results/feedback":
+            cam = body.get("cam")
+            if cam not in config.cameras():
+                raise ValueError("unknown camera")
+            kind = body.get("kind")
+            action = body.get("action")
+            name = body.get("name")
+            c = db.connect()
+            if action == "dismiss":
+                self._remove_result_files(cam, kind, name)
+                return h.send(200, {"ok": True, "results": self.results_state(cam)})
+            if action == "dismiss_stale" and kind == "outside":
+                d = os.path.join(config.LIVE, "outside")
+                removed = 0
+                if os.path.isdir(d):
+                    for n in sorted(os.listdir(d)):
+                        if not (n.endswith(".jpg") and n.startswith(cam + "-")):
+                            continue
+                        ts = float(n[len(cam) + 1:-4])
+                        has_raw = os.path.exists(os.path.join(d, "raw", n))
+                        if not has_raw and self._nearest_clean_frame(c, cam, ts) is None:
+                            self._remove_result_files(cam, "outside", n)
+                            removed += 1
+                return h.send(200, {"ok": True, "removed": removed, "results": self.results_state(cam)})
+            if action in ("not_him", "review"):
+                rel, box = self._import_result_frame(c, cam, kind, name)
+                if action == "not_him":
+                    rejected = [box] if box else []
+                    c.execute("INSERT OR REPLACE INTO reviews VALUES (?,?,?,?,?)",
+                              (rel, "none", None, json.dumps(rejected), time.time()))
+                    c.commit()
+                    self._remove_result_files(cam, kind, name)
+                    F.refresh(force=True)
+                    return h.send(200, {"ok": True, "file": rel, "results": self.results_state(cam)})
+                c.commit()
+                F.refresh(force=True)
+                return h.send(200, {"ok": True, "file": rel, "cam": cam})
+            raise ValueError("bad action")
         if p == "/api/runs/propose":
             servers.propose(F, body.get("cam")); return h.send(200, self.runs_state())
         m = re.fullmatch(r"/api/runs/(\d+)/(approve|decline|stop|use|unuse)", p)

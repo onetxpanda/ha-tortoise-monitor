@@ -204,7 +204,7 @@ def build(c):
         q = ",".join("?" * len(cams_)); h = ts - ts % 3600
         return bool(cams_) and c.execute(f"SELECT 1 FROM cycles WHERE camera IN ({q}) AND hour=? AND n > 0 LIMIT 1", (*cams_, h)).fetchone() is not None
     frames = {}
-    all_files = list(owl.keys()) + [f for f, r in idx.items() if r["camera"] in thermals and f not in owl]
+    all_files = list(owl.keys()) + [f for f, r in idx.items() if (r["camera"] in thermals or r["source"] == "result") and f not in owl]
     for f in all_files:
         dets = owl.get(f, [])
         r = idx.get(f)
@@ -229,7 +229,7 @@ def build(c):
             check = nearest_check(tss, chk, r["ts"], SNAP_NEAR)
         elif f in at_check:
             check = nearest_check(tss, chk, r["ts"], CHECK_NEAR)
-        x = {"file": f, "cam": r["camera"], "ts": r["ts"], "snap": snap, "size": [r["w"], r["h"]],
+        x = {"file": f, "cam": r["camera"], "ts": r["ts"], "snap": snap, "result": r["source"] == "result", "size": [r["w"], r["h"]],
              "cands": cands[:4], "s": s, "obox": obox, "m": m, "mbox": mbox, "check": check,
              "event": r["event_id"] if r["source"] in ("event", "event_snapshot") else None, "flabel": r["frigate_label"]}
         if r["camera"] in thermals:
@@ -273,6 +273,8 @@ def check_label(x):
         if x["where"] == "house" or (house_cam and x["where"] == "away"):
             return ("ask", "event_box") if strong else ("not", None)     # he was elsewhere
         return ("ask", "event_box") if some else ("not", None)           # no record of where he was
+    if x.get("result"):
+        return ("ask", "result_feedback")
     if ck is None:
         return ("ask", "snapshot") if x["snap"] and some else (None, None)
     if role(x["cam"]) == "house":
@@ -296,6 +298,7 @@ def why(x):
         "event_box": f"Frigate event ({x.get('flabel') or 'something'}): something here looks like him ({max(x['s'], x['m'] or 0):.2f})",
         "thermal_review": "Thermal frame while Pickle may be in his house: drag a box on him (or mark Not him)",
         "thermal_out_box": f"House camera says he's out, but thermal detector saw something ({x['m'] or 0:.2f})",
+        "result_feedback": "Flagged from Results: drag a box on him or mark Not him",
     }.get(x["info"] if x["label"] == "ask" else "", "")
 
 

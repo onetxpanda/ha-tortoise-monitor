@@ -123,8 +123,11 @@ const countsOf = (ov, revCounts) => revCounts || Object.fromEntries(Object.entri
 const PAGES = { review: 'Review', outline: 'Pen outline', training: 'Training', results: 'Results', heatmap: 'Heatmap', live: 'Live', servers: 'Training servers', jobs: 'Background jobs', storage: 'Storage' };
 const JOBS = { collect: 'Collection', label: 'First pass', pass: 'Detector pass' };
 function parseHash() {
-  const [page, arg] = (location.hash || '#review').slice(1).split('/');
-  return PAGES[page] ? { page, arg: decodeURIComponent(arg || ''), hash: location.hash || '#review' } : { page: 'review', arg: '', hash: '#review' };
+  const h = (location.hash || '#review').slice(1);
+  const [path, qs] = h.split('?');
+  const [page, arg] = path.split('/');
+  const params = Object.fromEntries(new URLSearchParams(qs || ''));
+  return PAGES[page] ? { page, arg: decodeURIComponent(arg || ''), params, hash: location.hash || '#review' } : { page: 'review', arg: '', params: {}, hash: '#review' };
 }
 function useRoute() {
   const [r, setR] = useState(parseHash);
@@ -248,7 +251,7 @@ function Marks({ it, sel, drawn, fs }) {
   </>;
 }
 
-function Review({ cam }) {
+function Review({ cam, first }) {
   const { ov, revCounts, setRevCounts } = useApp();
   const [st, setSt] = useState(null);
   const [err, setErr] = useState('');
@@ -273,7 +276,7 @@ function Review({ cam }) {
     setZoom(target ? zoomBox(x.size, target) : null);
     if (d.after) (new Image()).src = `img?f=${enc(d.after)}&w=1600`;  // the next frame, so it shows at once
   }, [setRevCounts]);
-  useEffect(() => { api('api/review?cam=' + enc(cam)).then(show).catch(e => setErr(e.message)); }, [cam, show]);
+  useEffect(() => { api('api/review?cam=' + enc(cam) + (first ? '&first=' + enc(first) : '')).then(show).catch(e => setErr(e.message)); }, [cam, first, show]);
 
   async function send(path, body) {
     if (busyRef.current) return;
@@ -645,19 +648,41 @@ function Training({ focus }) {
 
 // ── Results ───────────────────────────────────────────────────────────────────
 function Results({ cam }) {
-  const { ov } = useApp();
+  const { ov, loadOv } = useApp();
   const c = cam || camsOf(ov, 'yard')[0] || camsOf(ov)[0];
   const [st, setSt] = useState(null);
   const [err, setErr] = useState('');
   const [t, setT] = useState(0);
+  const [busy, setBusy] = useState('');
   useEffect(() => {
     api('api/results?cam=' + enc(c || '')).then(d => { setSt(d); setT(Date.now()); }).catch(e => setErr(e.message));
   }, [c]);
+  async function feedback(kind, action, name) {
+    const key = `${kind}:${name || ''}:${action}`;
+    if (busy) return;
+    setBusy(key);
+    try {
+      const res = await api('api/results/feedback', { cam: c, kind, action, name });
+      if (action === 'review' && res.file) {
+        location.hash = `#review/${enc(c)}?first=${enc(res.file)}`;
+        return;
+      }
+      if (res.results) { setSt(res.results); setT(Date.now()); }
+      if (action === 'not_him') { toast('Marked Not him — added to training set'); loadOv(); }
+      else if (action === 'dismiss_stale') toast(`Dismissed ${res.removed || 0} old snapshot${res.removed === 1 ? '' : 's'}`);
+      else toast('Removed');
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      setBusy('');
+    }
+  }
   if (err) return <><h2>Results</h2><div className="card"><p className="err">Couldn't load: {err}</p></div></>;
   if (!st) return <><h2>Results</h2><p className="mut">Loading…</p></>;
   if (!st.model) return <><h2>Results · {st.camName}</h2>
     <div className="card"><p>No detector in use for the {st.camName.toLowerCase()} camera yet. Approve a training run; when it finishes, press “Use this detector”.</p></div></>;
   const yard = st.role === 'yard';
+  const staleCount = st.outside.filter(f => !f.can_train).length;
   return <>
     <h2>Results · {st.camName}</h2>
     <p className="mut" style={{ margin: '0 0 10px' }}>Detector: run {st.model.run}, in use since {at(st.model.since)}{yard && <> · pen outline {st.outline ? 'drawn' : <span className="err">not drawn — <a href="#outline">draw it</a></span>}</>}</p>
@@ -677,10 +702,39 @@ function Results({ cam }) {
         return bad > 0 && <p className="mut">Frames not used: {bad}{st.unusable && <> · last {at(st.unusable.ts)}, {st.unusable.reason}</>}</p>;
       })()}
     </div>
-    {st.has_snapshot && <div className="card"><h3>Last seen on this camera</h3><div style={{ maxWidth: 800 }}><Img src={`live?name=${enc(st.cam)}.jpg&t=${t}`} style={{ width: '100%', borderRadius: 6 }} /></div></div>}
-    {yard && <div className="card"><h3>Seen outside the pen walls ({st.outside.length})</h3>
+    {st.has_snapshot && <div className="card">
+      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+        <h3 style={{ margin: 0 }}>Last seen on this camera</h3>
+        <div className="row" style={{ gap: 6 }}>
+          {st.snapshot_can_train ? <>
+            <button className="bad" disabled={!!busy} onClick={() => feedback('last', 'not_him')}>Not him · add to training</button>
+            <button disabled={!!busy} onClick={() => feedback('last', 'review')}>Fix box in Review</button>
+          </> : <>
+            <span className="mut" style={{ fontSize: 12 }}>No clean raw frame saved</span>
+            <button disabled={!!busy} onClick={() => feedback('last', 'dismiss')}>Dismiss</button>
+          </>}
+        </div>
+      </div>
+      <div style={{ maxWidth: 800 }}><Img src={`live?name=${enc(st.cam)}.jpg&t=${t}`} style={{ width: '100%', borderRadius: 6 }} /></div>
+    </div>}
+    {yard && <div className="card">
+      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+        <h3 style={{ margin: 0 }}>Seen outside the pen walls ({st.outside.length})</h3>
+        {staleCount > 0 && <button disabled={!!busy} onClick={() => feedback('outside', 'dismiss_stale')}>Dismiss {staleCount} without raw frame</button>}
+      </div>
       {st.outside.length
-        ? <div className="figs">{st.outside.map(f => <figure key={f.name}><img loading="lazy" src={`live?name=outside/${enc(f.name)}`} style={{ width: '100%' }} alt="" /><figcaption>{f.when}</figcaption></figure>)}</div>
+        ? <div className="figs">{st.outside.map(f => <figure key={f.name}>
+            <img loading="lazy" src={`live?name=outside/${enc(f.name)}`} style={{ width: '100%' }} alt="" />
+            <figcaption style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <span>{f.when}</span>
+              <span style={{ display: 'flex', gap: 4 }}>
+                {f.can_train ? <>
+                  <button className="bad" style={{ padding: '2px 7px', fontSize: 12 }} disabled={!!busy} onClick={() => feedback('outside', 'not_him', f.name)}>Not him</button>
+                  <button style={{ padding: '2px 7px', fontSize: 12 }} disabled={!!busy} onClick={() => feedback('outside', 'review', f.name)}>Fix box</button>
+                </> : <button style={{ padding: '2px 7px', fontSize: 12 }} disabled={!!busy} title="Saved before raw frames were kept — dismiss only" onClick={() => feedback('outside', 'dismiss', f.name)}>Dismiss</button>}
+              </span>
+            </figcaption>
+          </figure>)}</div>
         : <p className="mut">{st.outline ? 'None kept.' : 'Draw the pen outline first.'}</p>}
     </div>}
   </>;
@@ -998,7 +1052,7 @@ function Storage() {
 // ── App ───────────────────────────────────────────────────────────────────────
 function Page({ route }) {
   const { page, arg } = route;
-  if (page === 'review') return <Review key={arg} cam={arg} />;
+  if (page === 'review') return <Review key={arg + ':' + (route.params?.first || '')} cam={arg} first={route.params?.first || ''} />;
   if (page === 'outline') return <Outline />;
   if (page === 'training') return <Training key={arg} focus={arg ? +arg : null} />;
   if (page === 'results') return <Results key={arg} cam={arg} />;

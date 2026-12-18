@@ -114,6 +114,13 @@ def snapshot_jpeg(rgb, cam, box_frame, size, poly):
     return buf.getvalue()
 
 
+def raw_jpeg(rgb):
+    """Clean unannotated frame saved alongside a live snapshot so it can be fed back into training."""
+    from PIL import Image
+    buf = io.BytesIO(); Image.fromarray(rgb).save(buf, "JPEG", quality=90)
+    return buf.getvalue()
+
+
 class LocalLoop(threading.Thread):
     """This add-on's own detection for one camera (the fallback)."""
 
@@ -262,20 +269,42 @@ class Manager:
                 self.log(f"snapshot {cam}: {e}")
             if rgb is not None:
                 jp = snapshot_jpeg(rgb, cam, top[1], size, poly)
+                raw_jp = raw_jpeg(rgb)
+                meta = json.dumps({"ts": ts, "run": run, "score": top[0], "box": top[1],
+                                   "w": int(rgb.shape[1]), "h": int(rgb.shape[0]),
+                                   "det_w": size[0], "det_h": size[1], "place": place})
                 targets = (f"{cam}.jpg",) if is_thermal else (f"{cam}.jpg", "last.jpg")
                 for name in targets:
                     with open(os.path.join(config.LIVE, name + ".part"), "wb") as f:
                         f.write(jp)
                     os.replace(os.path.join(config.LIVE, name + ".part"), os.path.join(config.LIVE, name))
+                raw_dir = os.path.join(config.LIVE, "raw"); os.makedirs(raw_dir, exist_ok=True)
+                with open(os.path.join(raw_dir, f"{cam}.jpg.part"), "wb") as f:
+                    f.write(raw_jp)
+                os.replace(os.path.join(raw_dir, f"{cam}.jpg.part"), os.path.join(raw_dir, f"{cam}.jpg"))
+                with open(os.path.join(raw_dir, f"{cam}.json.part"), "w") as f:
+                    f.write(meta)
+                os.replace(os.path.join(raw_dir, f"{cam}.json.part"), os.path.join(raw_dir, f"{cam}.json"))
                 if not is_thermal:
                     self.mqtt.image("last_location", jp)
                 st["snap_ts"], st["snap_place"] = ts, place
                 if place == "outside":                   # kept for the Results page (the newest 200)
                     d = os.path.join(config.LIVE, "outside"); os.makedirs(d, exist_ok=True)
-                    with open(os.path.join(d, f"{cam}-{ts:.0f}.jpg"), "wb") as f:
+                    rd = os.path.join(d, "raw"); os.makedirs(rd, exist_ok=True)
+                    base = f"{cam}-{ts:.0f}"
+                    with open(os.path.join(d, f"{base}.jpg"), "wb") as f:
                         f.write(jp)
-                    for old in sorted(os.listdir(d))[:-200]:
+                    with open(os.path.join(rd, f"{base}.jpg"), "wb") as f:
+                        f.write(raw_jp)
+                    with open(os.path.join(rd, f"{base}.json"), "w") as f:
+                        f.write(meta)
+                    jpgs = sorted(n for n in os.listdir(d) if n.endswith(".jpg"))
+                    for old in jpgs[:-200]:
                         os.remove(os.path.join(d, old))
+                        for ext in (".jpg", ".json"):
+                            p_old = os.path.join(rd, old[:-4] + ext)
+                            if os.path.exists(p_old):
+                                os.remove(p_old)
 
     def publish(self):
         now = time.time()
