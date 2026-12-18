@@ -447,32 +447,39 @@ def diverse(pos, neg):
     hours; without him, a Frigate event once, a look-alike once per hour for
     each spot, an empty scene once per 20 minutes. The run in use's frames always stay."""
     order = lambda t: (not t[3], t[2] != "you", t[0]["snap"], t[0]["ts"])
-    kept, keys, recent = [], set(), collections.defaultdict(list)
-    for x, b, src, base in sorted(pos, key=order):
-        k = (x["file"] if x["snap"] else hour_key(x), *spot(x, b))
-        h = int(x["ts"] // 3600)
-        if not base:
-            if k in keys:
+    if len(pos) < 100:
+        kept = sorted(pos, key=order)
+    else:
+        kept, keys, recent = [], set(), collections.defaultdict(list)
+        for x, b, src, base in sorted(pos, key=order):
+            keep_all = x["snap"] or x.get("result")
+            k = (x["file"] if keep_all else hour_key(x), *spot(x, b))
+            h = int(x["ts"] // 3600)
+            if not base and not keep_all:
+                if k in keys:
+                    continue
+                if any(abs(x["ts"] - t) < SAME_SECS and iou(b, bb) >= SAME_IOU
+                       for hh in range(h - 2, h + 3) for t, bb in recent.get(hh, ())):
+                    continue
+            keys.add(k); recent[h].append((x["ts"], b)); kept.append((x, b, src, base))
+    if len(neg) < 100:
+        negs = [(x, None, src, base) for x, _, src, base in sorted(neg, key=order)]
+    else:
+        negs, nkeys = [], set()
+        for x, b, src, base in sorted(neg, key=order):
+            kind = neg_kind(x)
+            if x.get("event"):
+                k = ("event", x["event"])
+            elif x["snap"] or x.get("result"):
+                k = x["file"]
+            elif kind == "look-alike":
+                lk = max(([x["s"], x["obox"]], [x["m"] or 0, x["mbox"]]), key=lambda t: t[0])
+                k = ("look-alike", hour_key(x), *spot(x, lk[1]))
+            else:
+                t = local(x["ts"]); k = ("empty", t.strftime("%Y-%m-%d %H"), t.minute // 20)
+            if not base and k in nkeys:
                 continue
-            if not x["snap"] and any(abs(x["ts"] - t) < SAME_SECS and iou(b, bb) >= SAME_IOU
-                                     for hh in range(h - 2, h + 3) for t, bb in recent.get(hh, ())):
-                continue
-        keys.add(k); recent[h].append((x["ts"], b)); kept.append((x, b, src, base))
-    negs, nkeys = [], set()
-    for x, b, src, base in sorted(neg, key=order):
-        kind = neg_kind(x)
-        if x.get("event"):
-            k = ("event", x["event"])
-        elif x["snap"]:
-            k = x["file"]
-        elif kind == "look-alike":
-            lk = max(([x["s"], x["obox"]], [x["m"] or 0, x["mbox"]]), key=lambda t: t[0])
-            k = ("look-alike", hour_key(x), *spot(x, lk[1]))
-        else:
-            t = local(x["ts"]); k = ("empty", t.strftime("%Y-%m-%d %H"), t.minute // 20)
-        if not base and k in nkeys:
-            continue
-        nkeys.add(k); negs.append((x, None, src, base))
+            nkeys.add(k); negs.append((x, None, src, base))
     return kept, negs
 
 
@@ -578,6 +585,8 @@ def dataset(frames, revs, cam, c=None):
     fixed = db.kv_get(f"testdays:{cam}", None, c)
     if fixed:
         tdays = set(fixed["days"])
+    elif len({day_of(t[0]) for t in labelled}) < 3 or len(labelled) < 40:
+        tdays = set()
     else:
         allp, alln = diverse([t for t in labelled if t[1]], [t for t in labelled if not t[1]])
         tdays = choose_test_days(allp, alln)
@@ -605,7 +614,7 @@ def dataset(frames, revs, cam, c=None):
         by_day.setdefault(day_of(t[0]), []).append(t)
     capped = {}
     sizes = sorted((len(v) for v in by_day.values()), reverse=True)
-    if len(sizes) >= 2:
+    if len(sizes) >= 2 and len(kept) >= 100:
         cap = max(sizes[1], sum(min(s, sizes[1]) for s in sizes) // 3)
         for d, v in by_day.items():
             if len(v) > cap:
