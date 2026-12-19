@@ -555,6 +555,10 @@ class Site:
             hist = db.kv_get("outline_history", [], c); hist.append({"cam": cam, "poly": poly, "at": time.time()})
             db.kv_set("outline_history", hist[-50:], c); c.commit()
             return h.send(200, self.outline_state(cam))
+        if p == "/api/activity":
+            if not isinstance(body.get("events"), list):
+                raise ValueError("events list required")
+            return h.send(200, self.detection.set_activity_events(body["events"]))
         if p == "/api/results/feedback":
             cam = body.get("cam")
             if cam not in config.cameras():

@@ -800,10 +800,6 @@ class Manager:
                 if prev_same and prev_same.get("text") == e.get("text"):
                     migrated = True
                     continue
-                # Drop impossible patrol fired <60s after another event (from stale pre-event trail)
-                if e.get("text") == "Patrolling the yard" and prev_same and (float(e.get("ts", 0)) - float(prev_same.get("ts", 0))) < 60.0:
-                    migrated = True
-                    continue
                 cleaned.append(e)
             if isinstance(self.awake, dict) and self.awake.get("date") == today and self.awake.get("awake") and self.awake.get("woke_at"):
                 if not any(e.get("text") == "Woke up" for e in cleaned):
@@ -879,6 +875,29 @@ class Manager:
         st["events"] = [e for e in st["events"] if e.get("kind") != kind]
         if len(st["events"]) != before:
             db.kv_set("activity_log", st)
+
+    def set_activity_events(self, events):
+        """Replace today's persisted activity_log events and republish immediately."""
+        now = time.time()
+        today = datetime.fromtimestamp(now).astimezone().strftime("%Y-%m-%d")
+        norm = []
+        for e in events or []:
+            ts_val = e["ts"]
+            if isinstance(ts_val, str):
+                ts_val = datetime.fromisoformat(ts_val).timestamp()
+            norm.append({
+                "text": str(e["text"]),
+                "kind": str(e.get("kind", "info")),
+                "ts": float(ts_val),
+                "display": bool(e.get("display", True)),
+            })
+        norm.sort(key=lambda x: x["ts"])
+        with self.lock:
+            self.activity = {"date": today, "events": norm[-24:]}
+            snap = dict(self.activity)
+        db.kv_set("activity_log", snap)
+        self._publish_activity(now)
+        return snap
 
     def _publish_activity(self, now):
         today = datetime.fromtimestamp(now).astimezone().strftime("%Y-%m-%d")
