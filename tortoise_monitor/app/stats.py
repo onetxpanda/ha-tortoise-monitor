@@ -189,8 +189,12 @@ def build_slides(now=None):
             "body": f"Pickle's busiest hour exploring the yard today was {_fmt_hour(peak_h)}!",
         })
 
-    # 4. Soaking Pool (hidden when 0; dedup swims within 10 min)
-    swims = sorted(float(t) for t in (db.kv_get("swim_history", []) or []) if now - float(t) <= 7 * 86400)
+    # 4. Soaking Pool (past 7 completed days + today; hidden when 0; dedup swims within 10 min)
+    week_days = set(past7_keys) | {today}
+    swims = sorted(
+        float(t) for t in (db.kv_get("swim_history", []) or [])
+        if datetime.fromtimestamp(float(t)).astimezone().strftime("%Y-%m-%d") in week_days
+    )
     distinct_swims = []
     for t in swims:
         if not distinct_swims or (t - distinct_swims[-1]) >= 600.0:
@@ -217,8 +221,8 @@ def build_slides(now=None):
             body = f"On 70°F+ days Pickle averages {_fmt_dur(w_avg)} outside, compared to {_fmt_dur(c_avg)} on cooler days."
         slides.append({"id": "temp_vs_time", "kicker": "PICKLE STATS", "title": "Warm vs. Cool Days", "body": body})
 
-    # 6. Longest Day Outside (past 6 completed days + today = 7-day rolling window, unique weekday names)
-    cand_keys = past7_keys[:6] + [today]
+    # 6. Longest Day Outside (same past 7 completed days + today; prefix 'last' if 7 days ago)
+    cand_keys = past7_keys + [today]
     best = max(
         ((k, by_day[k]["out_s"]) for k in cand_keys if k in by_day and by_day[k]["out_s"] >= 1800),
         key=lambda kv: kv[1],
@@ -226,7 +230,11 @@ def build_slides(now=None):
     )
     if best:
         b_day, b_sec = best
-        day_name = "today" if b_day == today else datetime.strptime(b_day, "%Y-%m-%d").strftime("%A")
+        if b_day == today:
+            day_name = "today"
+        else:
+            wd = datetime.strptime(b_day, "%Y-%m-%d").strftime("%A")
+            day_name = f"last {wd}" if b_day == past7_keys[-1] else wd
         slides.append({
             "id": "longest_day_outside",
             "kicker": "PICKLE STATS",
