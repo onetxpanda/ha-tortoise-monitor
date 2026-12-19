@@ -38,6 +38,7 @@ SLEEP_CONFIRM_S = 35 * 60.0  # 35 minutes of continuous stillness to confirm bed
 SLEEP_WAKE_DIST = 6.0        # % of frame: sustained shift > 6% reverses a late-afternoon nap
 SLEEP_WAKE_SUSTAIN_S = 45.0  # must stay shifted at least this long to cancel bedtime
 SLEEP_MISS_TOLERANCE_S = 180.0  # tolerate brief missed house detections without resetting stillness
+ACTIVITY_COOLDOWN_S = 300.0     # 5 min dedup for identical consecutive activity events
 
 
 def server_fresh_s():
@@ -199,6 +200,7 @@ class Manager:
         self.location = db.kv_get("location", None)          # {"place": house|out|outside, "since": ts}
         self.awake = db.kv_get("awake_state", None)          # {"date", "awake", "woke_at", "reason", "anchor", "moved_since"}
         self.asleep = db.kv_get("asleep_state", None)        # {"date", "asleep", "asleep_at", "reason", "anchor", "still_since", "last_box_ts", "moved_since"}
+        self.activity = db.kv_get("activity_log", None)      # {"date", "events": [{"text", "kind", "ts"}]}
         self._thermal_valid = False
         self._thermal_pushed_at = 0.0
         self._thermal_pushed_xy = None
@@ -381,6 +383,7 @@ class Manager:
             self.mqtt.state("location", LOCATION_TEXT[self.location["place"]])
             from datetime import datetime, timezone
             self.mqtt.attributes("location", {"since": datetime.fromtimestamp(self.location["since"], timezone.utc).isoformat()})
+        self._publish_activity(now)
         if self.last_seen:
             from datetime import datetime, timezone
             self.mqtt.state("last_seen", datetime.fromtimestamp(self.last_seen["ts"], timezone.utc).isoformat())
@@ -419,6 +422,7 @@ class Manager:
                     st["moved_since"] = None
                     save = True
                     log_msg = "awake: woke up (yard)"
+                    self._record_activity_locked(today, "Woke up", "day", now)
                 elif house_box:
                     cx, cy = float(house_box["cx_pct"]), float(house_box["cy_pct"])
                     if not st.get("anchor"):
@@ -442,6 +446,7 @@ class Manager:
                                 st["moved_since"] = None
                                 save = True
                                 log_msg = f"awake: woke up (moved {dist:.1f}% from anchor)"
+                                self._record_activity_locked(today, "Woke up", "day", now)
                         else:
                             st["moved_since"] = None
             snap = dict(st)
@@ -487,6 +492,7 @@ class Manager:
                     st["reason"] = None
                     save = True
                     log_msg = "asleep: woke back up (left house)"
+                    self._remove_activity_kind_locked(today, "night")
                 if st.get("anchor") is not None or st.get("still_since") is not None:
                     st["anchor"] = None
                     st["still_since"] = None
@@ -513,6 +519,7 @@ class Manager:
                             st["moved_since"] = None
                             save = True
                             log_msg = f"asleep: woke back up (moved {dist:.1f}% from anchor)"
+                            self._remove_activity_kind_locked(today, "night")
                     else:
                         st["moved_since"] = None
                         st["last_box_ts"] = now
@@ -536,6 +543,8 @@ class Manager:
                                     st["moved_since"] = None
                                     save = True
                                     log_msg = f"asleep: confirmed ({st['reason']})"
+                                    self._remove_activity_kind_locked(today, "night")
+                                    self._record_activity_locked(today, "Went to bed", "night", st["asleep_at"])
                             else:
                                 st["anchor"] = [cx, cy]
                                 st["still_since"] = now
@@ -593,12 +602,82 @@ class Manager:
             payload = {"x_pct": float(x_pct), "y_pct": float(y_pct), "valid": bool(valid)}
         threading.Thread(target=ha.call_service, args=(svc, payload), daemon=True).start()
 
+    def _ensure_activity_today_locked(self, today):
+        """Ensure self.activity is initialized for `today`; seed already-known wake/bedtime
+        for today on first init, but never fabricate a startup/boot event."""
+        st = self.activity
+        if isinstance(st, dict) and st.get("date") == today and isinstance(st.get("events"), list):
+            return st, False
+        events = []
+        if isinstance(self.awake, dict) and self.awake.get("date") == today and self.awake.get("awake") and self.awake.get("woke_at"):
+            events.append({"text": "Woke up", "kind": "day", "ts": float(self.awake["woke_at"])})
+        if isinstance(self.asleep, dict) and self.asleep.get("date") == today and self.asleep.get("asleep") and self.asleep.get("asleep_at"):
+            events.append({"text": "Went to bed", "kind": "night", "ts": float(self.asleep["asleep_at"])})
+        events.sort(key=lambda e: e["ts"])
+        st = {"date": today, "events": events}
+        self.activity = st
+        return st, True
+
+    def _record_activity_locked(self, today, text, kind, ts):
+        """Called with self.lock held. Appends a real activity event with 5-min dedup."""
+        st, _ = self._ensure_activity_today_locked(today)
+        evs = st["events"]
+        if evs and evs[-1]["text"] == text and abs(float(ts) - float(evs[-1]["ts"])) < ACTIVITY_COOLDOWN_S:
+            return
+        evs.append({"text": text, "kind": kind, "ts": float(ts)})
+        evs.sort(key=lambda e: e["ts"])
+        if len(evs) > 24:
+            del evs[:-24]
+        db.kv_set("activity_log", st)
+
+    def _remove_activity_kind_locked(self, today, kind):
+        """Called with self.lock held. Removes all events of `kind` for today (e.g. nap reversal)."""
+        st, _ = self._ensure_activity_today_locked(today)
+        before = len(st["events"])
+        st["events"] = [e for e in st["events"] if e.get("kind") != kind]
+        if len(st["events"]) != before:
+            db.kv_set("activity_log", st)
+
+    def _publish_activity(self, now):
+        today = datetime.fromtimestamp(now).astimezone().strftime("%Y-%m-%d")
+        with self.lock:
+            st, changed = self._ensure_activity_today_locked(today)
+            events = list(st["events"])
+            loc_place = self.location["place"] if self.location else None
+            awake_today = bool(self.awake and self.awake.get("date") == today and self.awake.get("awake"))
+            asleep_today = bool(self.asleep and self.asleep.get("date") == today and self.asleep.get("asleep"))
+            snap = {"date": st["date"], "events": events}
+        if changed:
+            db.kv_set("activity_log", snap)
+        if loc_place in ("out", "outside"):
+            status = "Out in the yard"
+        elif asleep_today or not awake_today:
+            status = "Sleeping inside"
+        else:
+            status = "Hanging out inside"
+        self.mqtt.state("activity", events[-1]["text"] if events else status)
+        self.mqtt.attributes("activity", {
+            "date": today,
+            "status": status,
+            "events": [
+                {"text": e["text"], "kind": e["kind"], "ts": datetime.fromtimestamp(float(e["ts"]), timezone.utc).isoformat()}
+                for e in events
+            ],
+        })
+
     def set_location(self, place, why):
         """Called with self.lock held."""
         was = self.location["place"] if self.location else None
-        self.location = {"place": place, "since": time.time()}
+        now = time.time()
+        self.location = {"place": place, "since": now}
         db.kv_set("location", self.location)
         self.log(f"location: {LOCATION_TEXT.get(was, 'none')} -> {LOCATION_TEXT[place]}{why}")
+        if was is not None:
+            today = datetime.fromtimestamp(now).astimezone().strftime("%Y-%m-%d")
+            if was == "house" and place in ("out", "outside"):
+                self._record_activity_locked(today, "Went for a walk", "yard", now)
+            elif was in ("out", "outside") and place == "house":
+                self._record_activity_locked(today, "Came back inside", "house", now)
 
     def clear_outside_walls(self):
         """The Clear outside the walls button: back to what the house camera says now."""
