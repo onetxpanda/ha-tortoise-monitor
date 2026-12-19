@@ -348,8 +348,12 @@ class Manager:
         else:
             self.mqtt.state("house_box", "none")
             self.mqtt.attributes("house_box", {"valid": False})
-        self._update_awake(now, h_hit[1]["box_pct"] if h_hit else None, yard)
-        self._update_asleep(now, h_hit[1]["box_pct"] if h_hit else None, house, yard)
+        y_hit = next(((c_name, st) for c_name, st in self.cams.items()
+                      if rules.role(c_name) == "yard" and st["ts"] and now - st["ts"] < STALE_S and st.get("box_pct")), None)
+        obs_role, obs_box = (("house", h_hit[1]["box_pct"]) if h_hit else
+                             ("yard", y_hit[1]["box_pct"]) if y_hit else (None, None))
+        self._update_awake(now, obs_role, obs_box)
+        self._update_asleep(now, obs_role, obs_box)
         t_hit = next(((c_name, st) for c_name, st in self.cams.items()
                       if rules.role(c_name) == "thermal" and st["ts"] and now - st["ts"] < STALE_S and st.get("box_pct")), None)
         if t_hit:
@@ -393,9 +397,14 @@ class Manager:
         srcs = sorted({st["device"] for st in self.cams.values() if st["ts"] and now - st["ts"] < STALE_S and st["device"]})
         self.mqtt.state("detector", "; ".join(srcs) if srcs else "not running")
 
-    def _update_awake(self, now, house_box, in_yard):
-        """Daily wake-up tracker: resets at local midnight; trips once per day on
-        sustained movement from his sleeping spot (after WAKE_MIN_HOUR) or yard exit."""
+    @staticmethod
+    def _body_size(box):
+        return max(float(box.get("w_pct") or 0.0), float(box.get("h_pct") or 0.0))
+
+    def _update_awake(self, now, obs_role, obs_box):
+        """Daily wake-up tracker (camera-agnostic: works whether he slept in the house or yard).
+        Resets at local midnight; before WAKE_MIN_HOUR re-anchors overnight wiggles; after
+        WAKE_MIN_HOUR trips once per day on sustained movement or switching cameras."""
         local_dt = datetime.fromtimestamp(now).astimezone()
         today = local_dt.strftime("%Y-%m-%d")
         hour = local_dt.hour + local_dt.minute / 60.0
@@ -409,46 +418,52 @@ class Manager:
                     "awake": False,
                     "woke_at": None,
                     "reason": None,
-                    "anchor": [house_box["cx_pct"], house_box["cy_pct"]] if house_box else None,
+                    "anchor_role": obs_role,
+                    "anchor": [float(obs_box["cx_pct"]), float(obs_box["cy_pct"])] if obs_box else None,
                     "moved_since": None,
                 }
                 self.awake = st
                 save = True
-            if not st["awake"]:
-                if in_yard is True:
-                    st["awake"] = True
-                    st["woke_at"] = now
-                    st["reason"] = "yard"
-                    st["moved_since"] = None
+            if not st["awake"] and obs_box is not None:
+                cx, cy = float(obs_box["cx_pct"]), float(obs_box["cy_pct"])
+                body = self._body_size(obs_box)
+                wake_dist = max(3.5, 0.38 * body)
+                reanchor_dist = max(1.0, 0.08 * body)
+                if not st.get("anchor") or not st.get("anchor_role"):
+                    st["anchor_role"] = obs_role
+                    st["anchor"] = [cx, cy]
                     save = True
-                    log_msg = "awake: woke up (yard)"
-                    self._record_activity_locked(today, "Woke up", "day", now)
-                elif house_box:
-                    cx, cy = float(house_box["cx_pct"]), float(house_box["cy_pct"])
-                    if not st.get("anchor"):
+                elif hour < WAKE_MIN_HOUR:
+                    st["moved_since"] = None
+                    ax, ay = float(st["anchor"][0]), float(st["anchor"][1])
+                    if st.get("anchor_role") != obs_role or math.hypot(cx - ax, cy - ay) >= reanchor_dist:
+                        st["anchor_role"] = obs_role
                         st["anchor"] = [cx, cy]
                         save = True
+                elif st.get("anchor_role") != obs_role:
+                    st["awake"] = True
+                    st["woke_at"] = now
+                    st["reason"] = f"moved_{obs_role}"
+                    st["moved_since"] = None
+                    save = True
+                    log_msg = f"awake: woke up (switched to {obs_role})"
+                    self._record_activity_locked(today, "Woke up", "day", now)
+                else:
+                    ax, ay = float(st["anchor"][0]), float(st["anchor"][1])
+                    dist = math.hypot(cx - ax, cy - ay)
+                    if dist >= wake_dist:
+                        if st.get("moved_since") is None:
+                            st["moved_since"] = now
+                        elif now - float(st["moved_since"]) >= WAKE_SUSTAIN_S:
+                            st["awake"] = True
+                            st["woke_at"] = now
+                            st["reason"] = f"moved_{obs_role}"
+                            st["moved_since"] = None
+                            save = True
+                            log_msg = f"awake: woke up ({obs_role}, moved {dist:.1f}% >= {wake_dist:.1f}%)"
+                            self._record_activity_locked(today, "Woke up", "day", now)
                     else:
-                        ax, ay = float(st["anchor"][0]), float(st["anchor"][1])
-                        dist = math.hypot(cx - ax, cy - ay)
-                        if hour < WAKE_MIN_HOUR:
-                            st["moved_since"] = None
-                            if dist >= 2.0:
-                                st["anchor"] = [cx, cy]
-                                save = True
-                        elif dist >= WAKE_DIST_PCT:
-                            if st.get("moved_since") is None:
-                                st["moved_since"] = now
-                            elif now - float(st["moved_since"]) >= WAKE_SUSTAIN_S:
-                                st["awake"] = True
-                                st["woke_at"] = now
-                                st["reason"] = "moved"
-                                st["moved_since"] = None
-                                save = True
-                                log_msg = f"awake: woke up (moved {dist:.1f}% from anchor)"
-                                self._record_activity_locked(today, "Woke up", "day", now)
-                        else:
-                            st["moved_since"] = None
+                        st["moved_since"] = None
             snap = dict(st)
         if save:
             db.kv_set("awake_state", snap)
@@ -458,10 +473,10 @@ class Manager:
         woke_iso = datetime.fromtimestamp(snap["woke_at"], timezone.utc).isoformat() if snap.get("woke_at") else None
         self.mqtt.attributes("awake", {"date": snap["date"], "woke_at": woke_iso, "reason": snap.get("reason")})
 
-    def _update_asleep(self, now, house_box, in_house, in_yard):
-        """Daily bedtime tracker: resets at local midnight; trips after ~35 min of continuous
-        stillness inside the house in the afternoon/evening (no sunset/UV requirement),
-        and reverses if he wakes back up and moves or leaves the house."""
+    def _update_asleep(self, now, obs_role, obs_box):
+        """Daily bedtime tracker (camera-agnostic: works whether he settles in the house or yard).
+        Resets at local midnight; trips after ~35 min of continuous stillness in the afternoon/evening
+        (no sunset/UV requirement), and converts 'Went to bed' -> 'Took a nap' if he wakes back up."""
         local_dt = datetime.fromtimestamp(now).astimezone()
         today = local_dt.strftime("%Y-%m-%d")
         hour = local_dt.hour + local_dt.minute / 60.0
@@ -475,6 +490,7 @@ class Manager:
                     "asleep": False,
                     "asleep_at": None,
                     "reason": None,
+                    "anchor_role": None,
                     "anchor": None,
                     "still_since": None,
                     "last_box_ts": None,
@@ -483,50 +499,53 @@ class Manager:
                 self.asleep = st
                 save = True
             awake_today = bool(self.awake and self.awake.get("date") == today and self.awake.get("awake"))
-            loc_place = self.location["place"] if self.location else None
-            left_house = (in_yard is True) or (in_house is False and loc_place != "house") or (loc_place in ("out", "outside"))
-            if left_house:
+            if obs_box is not None:
+                cx, cy = float(obs_box["cx_pct"]), float(obs_box["cy_pct"])
+                body = self._body_size(obs_box)
+                still_radius = max(2.0, 0.15 * body)
+                nap_wake_dist = max(3.0, 0.25 * body)
                 if st["asleep"]:
-                    st["asleep"] = False
-                    st["asleep_at"] = None
-                    st["reason"] = None
-                    save = True
-                    log_msg = "asleep: woke back up (left house)"
-                    self._convert_bedtime_to_nap_locked(today)
-                if st.get("anchor") is not None or st.get("still_since") is not None:
-                    st["anchor"] = None
-                    st["still_since"] = None
-                    st["last_box_ts"] = None
-                    st["moved_since"] = None
-                    save = True
-            elif house_box is not None:
-                cx, cy = float(house_box["cx_pct"]), float(house_box["cy_pct"])
-                if st["asleep"]:
-                    if st.get("anchor") is None:
+                    if st.get("anchor_role") and st.get("anchor_role") != obs_role:
+                        st["asleep"] = False
+                        st["asleep_at"] = None
+                        st["reason"] = None
+                        st["anchor_role"] = obs_role
                         st["anchor"] = [cx, cy]
-                    ax, ay = float(st["anchor"][0]), float(st["anchor"][1])
-                    dist = math.hypot(cx - ax, cy - ay)
-                    if dist > SLEEP_WAKE_DIST:
-                        if st.get("moved_since") is None:
-                            st["moved_since"] = now
-                        elif now - float(st["moved_since"]) >= SLEEP_WAKE_SUSTAIN_S:
-                            st["asleep"] = False
-                            st["asleep_at"] = None
-                            st["reason"] = None
-                            st["anchor"] = [cx, cy]
-                            st["still_since"] = now
-                            st["last_box_ts"] = now
-                            st["moved_since"] = None
-                            save = True
-                            log_msg = f"asleep: woke back up (moved {dist:.1f}% from anchor)"
-                            self._convert_bedtime_to_nap_locked(today)
-                    else:
-                        st["moved_since"] = None
+                        st["still_since"] = now
                         st["last_box_ts"] = now
+                        st["moved_since"] = None
+                        save = True
+                        log_msg = f"asleep: woke back up (switched to {obs_role})"
+                        self._convert_bedtime_to_nap_locked(today)
+                    else:
+                        if st.get("anchor") is None:
+                            st["anchor_role"] = obs_role
+                            st["anchor"] = [cx, cy]
+                        ax, ay = float(st["anchor"][0]), float(st["anchor"][1])
+                        dist = math.hypot(cx - ax, cy - ay)
+                        if dist > nap_wake_dist:
+                            if st.get("moved_since") is None:
+                                st["moved_since"] = now
+                            elif now - float(st["moved_since"]) >= SLEEP_WAKE_SUSTAIN_S:
+                                st["asleep"] = False
+                                st["asleep_at"] = None
+                                st["reason"] = None
+                                st["anchor_role"] = obs_role
+                                st["anchor"] = [cx, cy]
+                                st["still_since"] = now
+                                st["last_box_ts"] = now
+                                st["moved_since"] = None
+                                save = True
+                                log_msg = f"asleep: woke back up ({obs_role}, moved {dist:.1f}% > {nap_wake_dist:.1f}%)"
+                                self._convert_bedtime_to_nap_locked(today)
+                        else:
+                            st["moved_since"] = None
+                            st["last_box_ts"] = now
                 else:
                     can_track = (hour >= SLEEP_MIN_HOUR) or (awake_today and hour >= SLEEP_TRACK_HOUR)
                     if can_track:
-                        if st.get("anchor") is None or st.get("still_since") is None:
+                        if st.get("anchor") is None or st.get("still_since") is None or st.get("anchor_role") != obs_role:
+                            st["anchor_role"] = obs_role
                             st["anchor"] = [cx, cy]
                             st["still_since"] = now
                             st["last_box_ts"] = now
@@ -534,27 +553,29 @@ class Manager:
                         else:
                             ax, ay = float(st["anchor"][0]), float(st["anchor"][1])
                             dist = math.hypot(cx - ax, cy - ay)
-                            if dist <= SLEEP_STILL_RADIUS:
+                            if dist <= still_radius:
                                 st["last_box_ts"] = now
                                 if hour >= SLEEP_MIN_HOUR and (now - float(st["still_since"])) >= SLEEP_CONFIRM_S:
                                     st["asleep"] = True
                                     st["asleep_at"] = float(st["still_since"])
-                                    st["reason"] = f"still_in_house_{int(SLEEP_CONFIRM_S // 60)}m"
+                                    st["reason"] = f"still_in_{obs_role}_{int(SLEEP_CONFIRM_S // 60)}m"
                                     st["moved_since"] = None
                                     save = True
                                     log_msg = f"asleep: confirmed ({st['reason']})"
                                     self._remove_activity_kind_locked(today, "night")
                                     self._record_activity_locked(today, "Went to bed", "night", st["asleep_at"])
                             else:
+                                st["anchor_role"] = obs_role
                                 st["anchor"] = [cx, cy]
                                 st["still_since"] = now
                                 st["last_box_ts"] = now
                                 save = True
             else:
-                # Brief missed house detection: tolerate up to SLEEP_MISS_TOLERANCE_S
+                # Brief missed detection: tolerate up to SLEEP_MISS_TOLERANCE_S
                 if not st["asleep"] and st.get("still_since") is not None:
                     last_ts = float(st.get("last_box_ts") or st["still_since"])
                     if now - last_ts > SLEEP_MISS_TOLERANCE_S:
+                        st["anchor_role"] = None
                         st["anchor"] = None
                         st["still_since"] = None
                         st["last_box_ts"] = None
@@ -662,10 +683,10 @@ class Manager:
             snap = {"date": st["date"], "events": events}
         if changed:
             db.kv_set("activity_log", snap)
-        if loc_place in ("out", "outside"):
+        if asleep_today or not awake_today:
+            status = "Sleeping outside" if loc_place in ("out", "outside") else "Sleeping inside"
+        elif loc_place in ("out", "outside"):
             status = "Out in the yard"
-        elif asleep_today or not awake_today:
-            status = "Sleeping inside"
         else:
             status = "Hanging out inside"
         self.mqtt.state("activity", events[-1]["text"] if events else status)
