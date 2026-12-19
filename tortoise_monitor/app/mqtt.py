@@ -17,6 +17,7 @@ ENTITIES = [
     ("sensor", "activity", {"name": "Activity", "icon": "mdi:timeline-text"}),
     ("sensor", "stats", {"name": "Stats", "icon": "mdi:chart-box-outline"}),
     ("binary_sensor", "in_yard", {"name": "Seen in yard", "icon": "mdi:grass"}),
+    ("sensor", "yard_box", {"name": "Yard box", "icon": "mdi:vector-square"}),
     ("binary_sensor", "outside_walls", {"name": "Outside pen walls", "icon": "mdi:fence"}),
     ("binary_sensor", "thermal_seen", {"name": "Seen on thermal", "icon": "mdi:thermometer-lines"}),
     ("sensor", "thermal_position", {"name": "Thermal position", "icon": "mdi:crosshairs-gps"}),
@@ -72,7 +73,7 @@ class Mqtt:
                 client.subscribe(cfg["command_topic"])
             else:
                 cfg["state_topic"] = f"{PREFIX}/{key}/state"
-            if key in ("last_seen", "location", "house_box", "thermal_position", "awake", "asleep", "activity", "stats"):
+            if key in ("last_seen", "location", "house_box", "yard_box", "thermal_position", "awake", "asleep", "activity", "stats"):
                 cfg["json_attributes_topic"] = f"{PREFIX}/{key}/attributes"
             client.publish(f"homeassistant/{comp}/{PREFIX}_{key}/config", json.dumps(cfg), retain=True)
         client.publish(f"{PREFIX}/status", "online", retain=True)

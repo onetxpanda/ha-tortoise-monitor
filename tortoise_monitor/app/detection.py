@@ -427,6 +427,19 @@ class Manager:
             self.mqtt.attributes("house_box", {"valid": False})
         y_hit = next(((c_name, st) for c_name, st in self.cams.items()
                       if rules.role(c_name) == "yard" and st["ts"] and now - st["ts"] < STALE_S and st.get("box_pct")), None)
+        if y_hit:
+            y_cam, y_st = y_hit
+            ybp = y_st["box_pct"]
+            self.mqtt.state("yard_box", f"{ybp['cx_pct']:.1f},{ybp['cy_pct']:.1f}")
+            self.mqtt.attributes("yard_box", {
+                "valid": True, **ybp,
+                "x1": ybp["x1_pct"], "y1": ybp["y1_pct"], "x2": ybp["x2_pct"], "y2": ybp["y2_pct"],
+                "cx": ybp["cx_pct"], "cy": ybp["cy_pct"], "w": ybp["w_pct"], "h": ybp["h_pct"],
+                "score": y_st["score"], "camera": y_cam, "ts": y_st["ts"],
+            })
+        else:
+            self.mqtt.state("yard_box", "none")
+            self.mqtt.attributes("yard_box", {"valid": False})
         obs_role, obs_box = (("house", h_hit[1]["box_pct"]) if h_hit else
                              ("yard", y_hit[1]["box_pct"]) if y_hit else (None, None))
         self._update_awake(now, obs_role, obs_box)
@@ -866,6 +879,15 @@ class Manager:
                 e["kind"] = "nap"
                 changed = True
         if changed:
+            # Collapse any adjacent duplicates exposed by renaming bedtime -> nap
+            deduped = []
+            for e in st["events"]:
+                disp = bool(e.get("display", True))
+                prev_same = next((p for p in reversed(deduped) if bool(p.get("display", True)) == disp), None)
+                if prev_same and prev_same.get("text") == e.get("text"):
+                    continue
+                deduped.append(e)
+            st["events"] = deduped
             db.kv_set("activity_log", st)
 
     def _remove_activity_kind_locked(self, today, kind):
