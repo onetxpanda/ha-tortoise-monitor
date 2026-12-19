@@ -275,7 +275,6 @@ class Manager:
         self._yard_last_ts = 0.0
         self._pool_since = None
         self._pool_last_in = 0.0
-        self._pool_logged = False
         self._pool_auto = db.kv_get("pool_auto", None)       # {"cam", "ellipse": [cx,cy,rx,ry], "ts"}
         self._pool_scan_at = 0.0
         self._stats_scan_at = 0.0
@@ -718,7 +717,6 @@ class Manager:
             if y_hit is None:
                 if self._pool_since is not None and (now - self._pool_last_in) > POOL_MISS_GRACE_S:
                     self._pool_since = None
-                    self._pool_logged = False
                 return
             y_cam, y_st = y_hit
             ts = float(y_st["ts"])
@@ -726,29 +724,25 @@ class Manager:
             # Foot point in % of frame (bottom-center of box, matching rules.foot)
             fx, fy = float(bp["cx_pct"]), float(bp["y2_pct"])
 
-            # 1. Going swimming (soaking pool zone dwell — manual pool_zone or auto-detected cyan pool)
+            # 1. Went swimming (soaking pool zone dwell — manual pool_zone or auto-detected cyan pool)
             pool = _parse_pool_zone((config.cameras().get(y_cam) or {}).get("pool_zone"))
             if pool is None and isinstance(self._pool_auto, dict) and self._pool_auto.get("ellipse"):
                 pool = ("ellipse", self._pool_auto["ellipse"])
-            in_pool = bool(pool and _point_in_pool(fx, fy, pool))
-            if in_pool:
+            if pool and _point_in_pool(fx, fy, pool):
                 self._pool_last_in = now
                 if self._pool_since is None:
                     self._pool_since = ts
-                    self._pool_logged = False
-                elif not self._pool_logged and (ts - self._pool_since) >= POOL_SUSTAIN_S:
-                    self._pool_logged = True
-                    if self._record_activity_locked(today, "Went swimming", "pool", self._pool_since):
+                elif (ts - self._pool_since) >= POOL_SUSTAIN_S:
+                    if self._record_activity_locked(today, "Went swimming", "pool", ts):
                         swims = [float(t) for t in (db.kv_get("swim_history", []) or []) if now - float(t) <= 14 * 86400]
-                        if not any(abs(float(self._pool_since) - t) < 600.0 for t in swims):
-                            swims.append(float(self._pool_since))
+                        if not any(abs(ts - t) < 600.0 for t in swims):
+                            swims.append(ts)
                             db.kv_set("swim_history", swims)
                         log_msgs.append(f"activity: Went swimming ({fx:.1f}%, {fy:.1f}%)")
             elif self._pool_since is not None and (now - self._pool_last_in) > POOL_MISS_GRACE_S:
                 self._pool_since = None
-                self._pool_logged = False
 
-            # 2. Patrolling the yard (speed-filtered 10-min heatmap grid trail; skip while in pool)
+            # 2. Patrolling the yard (speed-filtered 10-min heatmap grid trail)
             if ts > self._yard_last_ts:
                 self._yard_last_ts = ts
                 if not self._yard_trail:
@@ -761,7 +755,7 @@ class Manager:
             cutoff = ts - PATROL_WINDOW_S
             while self._yard_trail and self._yard_trail[0][0] < cutoff:
                 self._yard_trail.pop(0)
-            if not in_pool and len(self._yard_trail) >= PATROL_MIN_POINTS:
+            if len(self._yard_trail) >= PATROL_MIN_POINTS:
                 path = 0.0
                 px, py = self._yard_trail[0][1], self._yard_trail[0][2]
                 xs = [px]; ys = [py]
@@ -812,6 +806,13 @@ class Manager:
                     cleaned.insert(0, {"text": "Woke up", "kind": "day", "ts": float(self.awake["woke_at"]), "display": True})
                     cleaned.sort(key=lambda x: float(x.get("ts", 0)))
                     migrated = True
+            if isinstance(self.location, dict) and self.location.get("place") in ("out", "outside") and self.location.get("since"):
+                loc_since = float(self.location["since"])
+                if datetime.fromtimestamp(loc_since).astimezone().strftime("%Y-%m-%d") == today:
+                    if not any(e.get("text") == "Went outside" for e in cleaned):
+                        cleaned.append({"text": "Went outside", "kind": "yard", "ts": loc_since, "display": True})
+                        cleaned.sort(key=lambda x: float(x.get("ts", 0)))
+                        migrated = True
             if migrated:
                 st["events"] = cleaned
             return st, migrated
