@@ -628,7 +628,12 @@ class Manager:
         for today on first init, but never fabricate a startup/boot event."""
         st = self.activity
         if isinstance(st, dict) and st.get("date") == today and isinstance(st.get("events"), list):
-            return st, False
+            migrated = False
+            for e in st["events"]:
+                if e.get("text") == "Went for a walk":
+                    e["text"] = "Went outside"
+                    migrated = True
+            return st, migrated
         events = []
         if isinstance(self.awake, dict) and self.awake.get("date") == today and self.awake.get("awake") and self.awake.get("woke_at"):
             events.append({"text": "Woke up", "kind": "day", "ts": float(self.awake["woke_at"])})
