@@ -46,7 +46,7 @@ from datetime import datetime
 from . import config, db, ha
 
 POS, NEG, CAND = 0.40, 0.15, 0.10           # first-pass score: clearly him / clearly not / worth drawing
-MODEL_YES, MODEL_SHOW = 0.50, 0.25          # detector in use: found / worth drawing
+MODEL_YES, MODEL_SHOW = 0.65, 0.25          # detector in use: found / worth drawing
 SURE = 0.75                                 # detector in use: a frame with him it scores this or more teaches it nothing
 EVENT_NEAR = 60                             # a detector sighting within this many seconds says where he was at an event
 CHECK_NEAR = 40                             # a collected frame within this many seconds of a check is that check's frame
