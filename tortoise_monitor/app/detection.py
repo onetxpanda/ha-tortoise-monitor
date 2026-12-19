@@ -47,10 +47,8 @@ PATROL_CELL_PCT = 8.0           # coarse heatmap grid cell size (% of frame)
 PATROL_MIN_CELLS = 8            # must traverse >= 8 distinct grid cells (linear or circular trail)
 PATROL_PATH_PCT = 150.0         # cumulative smooth travel >= 150% of frame in 10 min
 PATROL_SPAN_PCT = 35.0          # spatial span >= 35% of frame (not pacing in one spot)
-PATROL_COOLDOWN_S = 3600.0      # log "Patrolling the yard" at most once per hour
 POOL_SUSTAIN_S = 15.0           # must stay in soaking pool >= 15s (ignores rim walk-bys)
 POOL_MISS_GRACE_S = 15.0        # tolerate brief missed detection while in pool
-POOL_COOLDOWN_S = 1800.0        # log "Going swimming" at most once per 30 min
 
 
 def server_fresh_s():
@@ -752,9 +750,7 @@ class Manager:
                         cells.add((int(nx // PATROL_CELL_PCT), int(ny // PATROL_CELL_PCT)))
                 span = math.hypot(max(xs) - min(xs), max(ys) - min(ys))
                 if path >= PATROL_PATH_PCT and span >= PATROL_SPAN_PCT and len(cells) >= PATROL_MIN_CELLS:
-                    last_p = self._last_activity_ts_locked(today, "Patrolling the yard")
-                    if ts - last_p >= PATROL_COOLDOWN_S:
-                        self._record_activity_locked(today, "Patrolling the yard", "patrol", ts)
+                    if self._record_activity_locked(today, "Patrolling the yard", "patrol", ts):
                         log_msgs.append(f"activity: Patrolling the yard (path={path:.0f}%, span={span:.0f}%, cells={len(cells)})")
 
             # 2. Going swimming (soaking pool zone dwell — manual pool_zone or auto-detected cyan pool)
@@ -766,9 +762,7 @@ class Manager:
                 if self._pool_since is None:
                     self._pool_since = ts
                 elif (ts - self._pool_since) >= POOL_SUSTAIN_S:
-                    last_s = self._last_activity_ts_locked(today, "Going swimming")
-                    if ts - last_s >= POOL_COOLDOWN_S:
-                        self._record_activity_locked(today, "Going swimming", "pool", self._pool_since)
+                    if self._record_activity_locked(today, "Going swimming", "pool", self._pool_since):
                         log_msgs.append(f"activity: Going swimming ({fx:.1f}%, {fy:.1f}%)")
             elif self._pool_since is not None and (now - self._pool_last_in) > POOL_MISS_GRACE_S:
                 self._pool_since = None
@@ -803,16 +797,20 @@ class Manager:
         return st, True
 
     def _record_activity_locked(self, today, text, kind, ts, display=True):
-        """Called with self.lock held. Appends a real activity event with 5-min dedup."""
+        """Called with self.lock held. Appends a real activity event; never duplicates
+        the immediately preceding event of the same visibility (no 'Patrolling' -> 'Patrolling')."""
         st, _ = self._ensure_activity_today_locked(today)
         evs = st["events"]
-        if evs and evs[-1]["text"] == text and abs(float(ts) - float(evs[-1]["ts"])) < ACTIVITY_COOLDOWN_S:
-            return
-        evs.append({"text": text, "kind": kind, "ts": float(ts), "display": bool(display)})
+        disp = bool(display)
+        last_same = next((e for e in reversed(evs) if bool(e.get("display", True)) == disp), None)
+        if last_same and last_same.get("text") == text:
+            return False
+        evs.append({"text": text, "kind": kind, "ts": float(ts), "display": disp})
         evs.sort(key=lambda e: e["ts"])
         if len(evs) > 24:
             del evs[:-24]
         db.kv_set("activity_log", st)
+        return True
 
     def _convert_bedtime_to_nap_locked(self, today):
         """Called with self.lock held. Turns an earlier 'Went to bed' into 'Took a nap'
