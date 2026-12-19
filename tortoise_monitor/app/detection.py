@@ -31,6 +31,13 @@ SNAP_EVERY_S = 30       # last-location picture: at most this often while he sta
 WAKE_DIST_PCT = 16.0    # centroid shift (% of frame, ~0.6-0.7 body lengths) to ignore wiggles in place
 WAKE_SUSTAIN_S = 45.0   # must stay shifted at least this long (ignores 1-2 frame detector jitter)
 WAKE_MIN_HOUR = 5.5     # before 5:30 AM local, re-anchor overnight wiggles instead of waking
+SLEEP_MIN_HOUR = 14.5   # 2:30 PM local: earliest hour to confirm bedtime
+SLEEP_TRACK_HOUR = 13.5 # 1:30 PM local: begin stillness window early if already awake today
+SLEEP_STILL_RADIUS = 4.0     # % of frame: staying within this radius counts as settled
+SLEEP_CONFIRM_S = 35 * 60.0  # 35 minutes of continuous stillness to confirm bedtime
+SLEEP_WAKE_DIST = 6.0        # % of frame: sustained shift > 6% reverses a late-afternoon nap
+SLEEP_WAKE_SUSTAIN_S = 45.0  # must stay shifted at least this long to cancel bedtime
+SLEEP_MISS_TOLERANCE_S = 180.0  # tolerate brief missed house detections without resetting stillness
 
 
 def server_fresh_s():
@@ -191,6 +198,7 @@ class Manager:
         self.last_seen = db.kv_get("last_seen", None)
         self.location = db.kv_get("location", None)          # {"place": house|out|outside, "since": ts}
         self.awake = db.kv_get("awake_state", None)          # {"date", "awake", "woke_at", "reason", "anchor", "moved_since"}
+        self.asleep = db.kv_get("asleep_state", None)        # {"date", "asleep", "asleep_at", "reason", "anchor", "still_since", "last_box_ts", "moved_since"}
         self._thermal_valid = False
         self._thermal_pushed_at = 0.0
         self._thermal_pushed_xy = None
@@ -339,6 +347,7 @@ class Manager:
             self.mqtt.state("house_box", "none")
             self.mqtt.attributes("house_box", {"valid": False})
         self._update_awake(now, h_hit[1]["box_pct"] if h_hit else None, yard)
+        self._update_asleep(now, h_hit[1]["box_pct"] if h_hit else None, house, yard)
         t_hit = next(((c_name, st) for c_name, st in self.cams.items()
                       if rules.role(c_name) == "thermal" and st["ts"] and now - st["ts"] < STALE_S and st.get("box_pct")), None)
         if t_hit:
@@ -443,6 +452,112 @@ class Manager:
         self.mqtt.state("awake", bool(snap["awake"]))
         woke_iso = datetime.fromtimestamp(snap["woke_at"], timezone.utc).isoformat() if snap.get("woke_at") else None
         self.mqtt.attributes("awake", {"date": snap["date"], "woke_at": woke_iso, "reason": snap.get("reason")})
+
+    def _update_asleep(self, now, house_box, in_house, in_yard):
+        """Daily bedtime tracker: resets at local midnight; trips after ~35 min of continuous
+        stillness inside the house in the afternoon/evening (no sunset/UV requirement),
+        and reverses if he wakes back up and moves or leaves the house."""
+        local_dt = datetime.fromtimestamp(now).astimezone()
+        today = local_dt.strftime("%Y-%m-%d")
+        hour = local_dt.hour + local_dt.minute / 60.0
+        save = False
+        log_msg = None
+        with self.lock:
+            st = self.asleep
+            if not isinstance(st, dict) or st.get("date") != today:
+                st = {
+                    "date": today,
+                    "asleep": False,
+                    "asleep_at": None,
+                    "reason": None,
+                    "anchor": None,
+                    "still_since": None,
+                    "last_box_ts": None,
+                    "moved_since": None,
+                }
+                self.asleep = st
+                save = True
+            awake_today = bool(self.awake and self.awake.get("date") == today and self.awake.get("awake"))
+            loc_place = self.location["place"] if self.location else None
+            left_house = (in_yard is True) or (in_house is False and loc_place != "house") or (loc_place in ("out", "outside"))
+            if left_house:
+                if st["asleep"]:
+                    st["asleep"] = False
+                    st["asleep_at"] = None
+                    st["reason"] = None
+                    save = True
+                    log_msg = "asleep: woke back up (left house)"
+                if st.get("anchor") is not None or st.get("still_since") is not None:
+                    st["anchor"] = None
+                    st["still_since"] = None
+                    st["last_box_ts"] = None
+                    st["moved_since"] = None
+                    save = True
+            elif house_box is not None:
+                cx, cy = float(house_box["cx_pct"]), float(house_box["cy_pct"])
+                if st["asleep"]:
+                    if st.get("anchor") is None:
+                        st["anchor"] = [cx, cy]
+                    ax, ay = float(st["anchor"][0]), float(st["anchor"][1])
+                    dist = math.hypot(cx - ax, cy - ay)
+                    if dist > SLEEP_WAKE_DIST:
+                        if st.get("moved_since") is None:
+                            st["moved_since"] = now
+                        elif now - float(st["moved_since"]) >= SLEEP_WAKE_SUSTAIN_S:
+                            st["asleep"] = False
+                            st["asleep_at"] = None
+                            st["reason"] = None
+                            st["anchor"] = [cx, cy]
+                            st["still_since"] = now
+                            st["last_box_ts"] = now
+                            st["moved_since"] = None
+                            save = True
+                            log_msg = f"asleep: woke back up (moved {dist:.1f}% from anchor)"
+                    else:
+                        st["moved_since"] = None
+                        st["last_box_ts"] = now
+                else:
+                    can_track = (hour >= SLEEP_MIN_HOUR) or (awake_today and hour >= SLEEP_TRACK_HOUR)
+                    if can_track:
+                        if st.get("anchor") is None or st.get("still_since") is None:
+                            st["anchor"] = [cx, cy]
+                            st["still_since"] = now
+                            st["last_box_ts"] = now
+                            save = True
+                        else:
+                            ax, ay = float(st["anchor"][0]), float(st["anchor"][1])
+                            dist = math.hypot(cx - ax, cy - ay)
+                            if dist <= SLEEP_STILL_RADIUS:
+                                st["last_box_ts"] = now
+                                if hour >= SLEEP_MIN_HOUR and (now - float(st["still_since"])) >= SLEEP_CONFIRM_S:
+                                    st["asleep"] = True
+                                    st["asleep_at"] = float(st["still_since"])
+                                    st["reason"] = f"still_in_house_{int(SLEEP_CONFIRM_S // 60)}m"
+                                    st["moved_since"] = None
+                                    save = True
+                                    log_msg = f"asleep: confirmed ({st['reason']})"
+                            else:
+                                st["anchor"] = [cx, cy]
+                                st["still_since"] = now
+                                st["last_box_ts"] = now
+                                save = True
+            else:
+                # Brief missed house detection: tolerate up to SLEEP_MISS_TOLERANCE_S
+                if not st["asleep"] and st.get("still_since") is not None:
+                    last_ts = float(st.get("last_box_ts") or st["still_since"])
+                    if now - last_ts > SLEEP_MISS_TOLERANCE_S:
+                        st["anchor"] = None
+                        st["still_since"] = None
+                        st["last_box_ts"] = None
+                        save = True
+            snap = dict(st)
+        if save:
+            db.kv_set("asleep_state", snap)
+        if log_msg:
+            self.log(log_msg)
+        self.mqtt.state("asleep", bool(snap["asleep"]))
+        asleep_iso = datetime.fromtimestamp(snap["asleep_at"], timezone.utc).isoformat() if snap.get("asleep_at") else None
+        self.mqtt.attributes("asleep", {"date": snap["date"], "asleep_at": asleep_iso, "reason": snap.get("reason")})
 
     def _push_thermal_spot(self, x_pct, y_pct, valid, now, box_pct=None):
         """Notify ESPHome's dynamic tracked spot or box (throttled keepalive while valid; immediate on transition)."""
