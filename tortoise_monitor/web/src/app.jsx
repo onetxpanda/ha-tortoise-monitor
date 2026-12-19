@@ -692,12 +692,12 @@ function TestDays({ tests }) {
           <span>{t.camName}</span>
           {t.in_use_run != null ? <span className="pill ok" style={{ fontSize: 11 }}>Run #{t.in_use_run}</span> : <span className="pill" style={{ fontSize: 11 }}>No model</span>}
         </div>
-        {t.test_days.length ? <>
+        {(t.test > 0) ? <>
           <div className="kpi-lbl"><span>Test Found</span><span>{fPct != null ? `${fPct}% (${iu.found}/${iu.with_him})` : `${t.test_pos}+ / ${t.test_neg}-`}</span></div>
           {fPct != null && <div className="meter"><i className={fPct >= 80 ? 'ok' : 'acc'} style={{ width: `${fPct}%` }} /></div>}
           {faPct != null && <div className="kpi-sub"><span>False alarms: {faPct}% ({iu.false_alarms}/{iu.without_him})</span>{iu.waiting ? <span>· {iu.waiting} waiting</span> : null}</div>}
-          <div className="kpi-sub">{t.test_days.map(fmtDay).join(' · ')}</div>
-        </> : <div className="kpi-sub">No test holdout yet</div>}
+          <div className="kpi-sub">{t.split === 'stratified' ? `Stratified · ${t.test_pos}+ / ${t.test_neg}- · ${t.test_spots}/${t.spots} cells` : t.test_days.map(fmtDay).join(' · ')}</div>
+        </> : <div className="kpi-sub">No test holdout yet (&lt;20 frames)</div>}
       </div>;
     })}
   </div>;
@@ -758,6 +758,52 @@ function Training({ focus }) {
   </>;
 }
 
+function CoverageMap({ cov }) {
+  const [open, setOpen] = useState(true);
+  if (!cov || !cov.cells) return null;
+  const { cols, rows, cells, bg_frame, covered_cells, active_cells, strong_cells, neg_by_light } = cov;
+  const negTxt = Object.entries(neg_by_light || {}).map(([k, v]) => `${k} ${v}`).join(' · ');
+  return <div className="card" style={{ marginBottom: 12 }}>
+    <div className="row" style={{ justifyContent: 'space-between', marginTop: 0 }}>
+      <div className="row" style={{ marginTop: 0, gap: 8 }}>
+        <h3 style={{ margin: 0 }}>Coverage grid ({cols}×{rows})</h3>
+        <span className="pill ok" style={{ fontSize: 12 }}>{covered_cells}/{active_cells} cells</span>
+        <span className="pill" style={{ fontSize: 12 }}>{strong_cells} strong (≥5)</span>
+        {negTxt && <span className="mut" style={{ fontSize: 12 }}>Not him: {negTxt}</span>}
+      </div>
+      <button style={{ padding: '3px 9px', fontSize: 12 }} onClick={() => setOpen(v => !v)}>{open ? 'Hide' : 'Show'}</button>
+    </div>
+    {open && bg_frame && <div style={{ maxWidth: 640, marginTop: 8 }}>
+      <div className="pic" style={{ borderRadius: 6, overflow: 'hidden' }}>
+        <img src={`img?f=${enc(bg_frame)}&w=800`} alt="" />
+        <svg viewBox={`0 0 ${cols * 100} ${rows * 100}`} preserveAspectRatio="none">
+          {cells.map(cl => {
+            const x = cl.gx * 100, y = cl.gy * 100;
+            const fill = !cl.in_pen ? 'rgba(15,17,21,0.55)'
+              : cl.count === 0 ? 'rgba(248,81,73,0.34)'
+              : cl.count < 5 ? 'rgba(242,201,76,0.28)'
+              : 'rgba(63,185,80,0.30)';
+            const lightInfo = Object.entries(cl.by_light || {}).map(([k, v]) => `${k}:${v}`).join(' ');
+            const aspInfo = Object.entries(cl.by_aspect || {}).map(([k, v]) => `${k}:${v}`).join(' ');
+            const tip = !cl.in_pen ? 'Outside pen' : `${cl.count} Him${lightInfo ? ' · ' + lightInfo : ''}${aspInfo ? ' · ' + aspInfo : ''}`;
+            return <g key={`${cl.gx}-${cl.gy}`}>
+              <rect x={x} y={y} width={100} height={100} fill={fill} stroke="rgba(255,255,255,0.28)" strokeWidth="1.5">
+                <title>{tip}</title>
+              </rect>
+              {cl.in_pen && <text x={x + 50} y={y + 56} textAnchor="middle" fontSize="22" fontWeight="700" style={{ pointerEvents: 'none' }}>{cl.count}</text>}
+            </g>;
+          })}
+        </svg>
+      </div>
+      <div className="legend" style={{ marginTop: 6 }}>
+        <span><i style={{ background: 'rgba(248,81,73,0.7)' }} />0 (blind spot)</span>
+        <span><i style={{ background: 'rgba(242,201,76,0.75)' }} />1–4 (sparse)</span>
+        <span><i style={{ background: 'rgba(63,185,80,0.75)' }} />5+ (covered)</span>
+      </div>
+    </div>}
+  </div>;
+}
+
 // ── Training set browser ──────────────────────────────────────────────────────
 function Dataset({ cam }) {
   const { ov, loadOv } = useApp();
@@ -805,6 +851,7 @@ function Dataset({ cam }) {
   </div>;
   return <>
     <h2>Training set · {st.camName}</h2>
+    {st.coverage && <CoverageMap cov={st.coverage} />}
     <div className="card">
       <div className="row" style={{ gap: 10, justifyContent: 'space-between' }}>
         <div className="row" style={{ gap: 8 }}>

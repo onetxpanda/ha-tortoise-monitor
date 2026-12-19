@@ -53,7 +53,9 @@ CHECK_NEAR = 40                             # a collected frame within this many
 SNAP_NEAR = 120                             # for Frigate's event snapshots
 SAME_IOU, SAME_SECS = 0.8, 7200             # him in the same spot within 2 hours: not a new frame
 GRID = (4, 3)                               # parts of the picture, for "one per hour for each part"
-TEST_MIN, TEST_MAX = 0.20, 0.40             # test days: at least / never more than this share of the frames with him
+COV_GRID = (5, 4)                           # coverage grid (cols x rows) for diversity & stratified splits
+TEST_MIN, TEST_MAX = 0.20, 0.40             # legacy test-day bounds
+TEST_SHARE = 0.17                           # stratified per-frame test holdout (~17%)
 NIGHT_SUN = -6.0                            # sun below this many degrees: night
 
 
@@ -341,10 +343,122 @@ def asked(frames):
     return keep
 
 
+def light_bucket(ts, cam):
+    """Lighting / time-of-day stratum for diversity & stratified splits."""
+    h = local(ts).hour
+    if role(cam) == "yard":
+        if 6 <= h < 10:
+            return "morning"
+        if 10 <= h < 14:
+            return "midday"
+        if 14 <= h < 18:
+            return "afternoon"
+        if 18 <= h < 20:
+            return "dusk"
+        return "night"
+    return "day" if 8 <= h < 20 else "night"
+
+
+def cov_cell(x, box, grid=COV_GRID):
+    """(gx, gy) cell of box center in a cols x rows grid."""
+    W, H = x["size"]
+    cx = ((box[0] + box[2]) * 0.5) / max(1, W)
+    cy = ((box[1] + box[3]) * 0.5) / max(1, H)
+    gx = min(grid[0] - 1, max(0, int(cx * grid[0])))
+    gy = min(grid[1] - 1, max(0, int(cy * grid[1])))
+    return gx, gy
+
+
+def aspect_bucket(box):
+    """Coarse pose/orientation proxy from bounding box aspect ratio."""
+    w = max(1.0, box[2] - box[0])
+    h = max(1.0, box[3] - box[1])
+    r = w / h
+    return "wide" if r >= 1.25 else "tall" if r < 0.85 else "square"
+
+
+def coverage_grid(frames, revs, cam, c=None):
+    """5x4 spatial x lighting x aspect coverage map of human-reviewed frames for `cam`."""
+    c = c or db.connect()
+    cols, rows = COV_GRID
+    poly = outline(cam, c) if outlined(cam) else None
+    cells = []
+    for gy in range(rows):
+        for gx in range(cols):
+            cx = (gx + 0.5) / cols
+            cy = (gy + 0.5) / rows
+            in_pen = True if not poly else inside((cx, cy), poly)
+            cells.append({"gx": gx, "gy": gy, "count": 0, "in_pen": in_pen, "by_light": {}, "by_aspect": {}})
+    neg_by_light = {}
+    total_pos = total_neg = 0
+    bg_frame = None
+    bg_score = -1
+    for x in frames.values():
+        if x["cam"] != cam:
+            continue
+        # Pick a clean daytime full frame as background image for the grid overlay
+        if not x["snap"]:
+            h = local(x["ts"]).hour
+            sc = (2 if 10 <= h < 16 else 1 if 8 <= h < 18 else 0) * 1e12 + x["ts"]
+            if sc > bg_score:
+                bg_score = sc
+                bg_frame = x["file"]
+        lab, box, _ = final(x, revs.get(x["file"]))
+        lb = light_bucket(x["ts"], cam)
+        if lab == "pos" and box:
+            total_pos += 1
+            gx, gy = cov_cell(x, box)
+            cell = cells[gy * cols + gx]
+            cell["count"] += 1
+            cell["by_light"][lb] = cell["by_light"].get(lb, 0) + 1
+            ab = aspect_bucket(box)
+            cell["by_aspect"][ab] = cell["by_aspect"].get(ab, 0) + 1
+        elif lab == "neg":
+            total_neg += 1
+            neg_by_light[lb] = neg_by_light.get(lb, 0) + 1
+    active = [cl for cl in cells if cl["in_pen"]]
+    covered = sum(1 for cl in active if cl["count"] > 0)
+    strong = sum(1 for cl in active if cl["count"] >= 5)
+    return {
+        "cols": cols, "rows": rows, "cells": cells,
+        "total_pos": total_pos, "total_neg": total_neg, "neg_by_light": neg_by_light,
+        "active_cells": len(active), "covered_cells": covered, "strong_cells": strong,
+        "bg_frame": bg_frame,
+    }
+
+
 def queue(frames, revs, cam=None):
+    """Rarity-first review queue: prioritize flagged Results, then sparse (position x lighting) buckets,
+    then uncertain detector scores (0.25-0.65), then newest."""
     keep = asked(frames)
+    pos_counts = collections.Counter()
+    neg_counts = collections.Counter()
+    for x in frames.values():
+        if cam and x["cam"] != cam:
+            continue
+        lab, box, _ = final(x, revs.get(x["file"]))
+        lb = light_bucket(x["ts"], x["cam"])
+        if lab == "pos" and box:
+            gx, gy = cov_cell(x, box)
+            pos_counts[(x["cam"], gx, gy, lb)] += 1
+        elif lab == "neg":
+            neg_counts[(x["cam"], lb)] += 1
     items = [frames[f] for f in keep if (not cam or frames[f]["cam"] == cam) and f not in revs]
-    items.sort(key=lambda x: -x["ts"])               # newest first: today's light and weather
+
+    def priority(x):
+        is_result = 0 if x.get("result") else 1
+        lb = light_bucket(x["ts"], x["cam"])
+        box = x.get("mbox") or x.get("obox")
+        if box:
+            gx, gy = cov_cell(x, box)
+            rarity = pos_counts[(x["cam"], gx, gy, lb)]
+        else:
+            rarity = neg_counts[(x["cam"], lb)]
+        sc = x["m"] if x["m"] is not None else x["s"]
+        uncertain = 0 if 0.25 <= sc <= 0.65 else 1
+        return (is_result, rarity, uncertain, -x["ts"])
+
+    items.sort(key=priority)
     return items
 
 
@@ -552,20 +666,35 @@ def in_use_score(tpos, tneg):
     return k
 
 
+def stratified_test_files(labelled, cam):
+    """Deterministic ~17% stratified test holdout across (position x lighting) for positives
+    and (lighting x kind) for negatives, using only full frames (never event snapshots)."""
+    eligible = [t for t in labelled if not t[0]["snap"]]
+    if len(eligible) < 20:
+        return set()
+    strata = collections.defaultdict(list)
+    for t in eligible:
+        x, box, *_ = t
+        lb = light_bucket(x["ts"], cam)
+        key = ("pos", *cov_cell(x, box), lb) if box else ("neg", lb, neg_kind(x))
+        strata[key].append(x["file"])
+    test_files = set()
+    for key, files in strata.items():
+        files.sort(key=lambda f: hashlib.md5(f.encode()).hexdigest())
+        n = len(files)
+        if n >= 3:
+            take = max(1, int(round(n * TEST_SHARE)))
+            test_files.update(files[:take])
+        elif n == 2:
+            # Deterministic ~17% chance to take 1 of 2 so small strata aren't over-held-out
+            if int(hashlib.md5(files[0].encode()).hexdigest()[:4], 16) < int(65536 * TEST_SHARE):
+                test_files.add(files[0])
+    return test_files
+
+
 def dataset(frames, revs, cam, c=None):
     """Training items [(frame, box or None, split)] and their counts. split:
-    "train" (the other days) or "test" (the test days).
-
-    The test days are fixed once a run has been approved with them (kv
-    testdays:<cam>); until then they are chosen afresh (choose_test_days()).
-    Every labelled full frame of a test day is a test frame, made diverse; the
-    day's event snapshots are not used; nothing from a test day ever trains.
-
-    On the other days, the run in use's frames stay, and a new labelled frame
-    (your answers, the safety checks, Frigate events) joins only if it teaches
-    the detector in use something (teaches()); then they are made diverse
-    (diverse()), and no training day may give more new frames with him than
-    the next-largest day or a third of them, whichever is more."""
+    "train" or "test" (deterministic stratified holdout across position x lighting)."""
     c = c or db.connect()
     run_in_use, base_files = in_use_items(cam, c)
     labelled = []
@@ -581,24 +710,15 @@ def dataset(frames, revs, cam, c=None):
         else:
             continue
         labelled.append((x, box, src, x["file"] in base_files))
-    trained = trained_days(run_in_use, c)
-    all_days = {day_of(t[0]) for t in labelled}
-    fixed = db.kv_get(f"testdays:{cam}", None, c)
-    if len(all_days) < 3 or len(labelled) < 40:
-        tdays = set()
-    elif fixed and sum(1 for t in labelled if day_of(t[0]) in set(fixed["days"])) <= 0.5 * len(labelled):
-        tdays = set(fixed["days"])
-    else:
-        allp, alln = diverse([t for t in labelled if t[1]], [t for t in labelled if not t[1]])
-        tdays = choose_test_days(allp, alln)
-    tl = [t for t in labelled if day_of(t[0]) in tdays and not t[0]["snap"]]
-    test_snaps = sum(1 for t in labelled if day_of(t[0]) in tdays and t[0]["snap"])
-    tpos, tneg = diverse([t for t in tl if t[1]], [t for t in tl if not t[1]])
+    test_files = stratified_test_files(labelled, cam)
+    tl = [t for t in labelled if t[0]["file"] in test_files]
+    tpos = [t for t in tl if t[1]]
+    tneg = [t for t in tl if not t[1]]
 
     pos, neg = [], []
     known = waiting = 0
     for x, box, src, base in labelled:
-        if day_of(x) in tdays:
+        if x["file"] in test_files:
             continue
         if run_in_use is not None and not base and len(labelled) >= 100:
             t = teaches(x, box)
@@ -635,15 +755,15 @@ def dataset(frames, revs, cam, c=None):
          "in_use_run": run_in_use, "from_in_use": sum(1 for p in train_pos if p[3]) + sum(1 for n in negs if n[3]),
          "new": sum(1 for p in train_pos if not p[3]) + sum(1 for n in negs if not n[3]), "known": known, "waiting": waiting,
          "left_out": sum(1 for x in frames.values() if x["cam"] == cam and x["label"] == "ask" and x["file"] not in revs),
-         "split": "test days", "capped": capped, "train_days": len({day_of(t[0]) for t in train_pos}),
+         "split": "stratified", "capped": capped, "train_days": len({day_of(t[0]) for t in train_pos}),
          "train": sum(1 for i in items if i[2] == "train"),
-         "test_days": sorted(tdays), "test_fixed": bool(fixed), "test_since_run": fixed.get("run") if fixed else None,
-         "test": len(tpos) + len(tneg), "test_pos": len(tpos), "test_neg": len(tneg), "test_snaps_unused": test_snaps,
+         "test_days": [], "test_fixed": True, "test_since_run": None,
+         "test": len(tpos) + len(tneg), "test_pos": len(tpos), "test_neg": len(tneg), "test_snaps_unused": 0,
          "test_night_pos": None if None in nights[0] else sum(nights[0]),
          "test_night_neg": None if None in nights[1] else sum(nights[1]),
-         "test_spots": len({spot(x, b) for x, b, *_ in tpos}), "spots": len({spot(x, b) for x, b, *_ in labelled if b and not x["snap"]}),
+         "test_spots": len({cov_cell(x, b) for x, b, *_ in tpos}), "spots": len({cov_cell(x, b) for x, b, *_ in labelled if b and not x["snap"]}),
          "test_events": dict(collections.Counter(neg_kind(x) for x, *_ in tneg if x.get("event"))),
-         "test_in_use_trained": sum(1 for x, *_ in tpos + tneg if day_of(x) in trained),
+         "test_in_use_trained": sum(1 for x, *_ in tpos + tneg if x["file"] in base_files),
          "test_in_use": in_use_score(tpos, tneg) if run_in_use is not None else None,
          "reviews": sum(1 for f in revs if f in frames and frames[f]["cam"] == cam)}
     return items, k
@@ -651,7 +771,10 @@ def dataset(frames, revs, cam, c=None):
 
 def default_config(cam):
     imgsz = int(config.cameras().get(cam, {}).get("imgsz", 960))
-    return {"model": "yolo11n.pt", "imgsz": imgsz, "epochs": 40, "batch": 16, "device": "cpu"}
+    cfg = {"model": "yolo11n.pt", "imgsz": imgsz, "epochs": 40, "batch": 16, "device": "cpu"}
+    if role(cam) == "thermal":
+        cfg["hsv_h"] = 0.0
+    return cfg
 
 
 def protected_files(c):

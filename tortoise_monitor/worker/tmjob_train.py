@@ -167,9 +167,10 @@ def main():
                     model.train(resume=True, device=dev)
                 else:
                     # every epoch (patience 0: no early stopping), no validation between epochs
+                    extra = {k: cfg[k] for k in ("hsv_h", "hsv_s", "hsv_v") if k in cfg}
                     model.train(data=f"{data}/data.yaml", imgsz=cfg["imgsz"], epochs=cfg["epochs"], batch=cfg["batch"],
                                 patience=0, val=False, device=dev, workers=8 if gpu else 4, cache="ram", project=out,
-                                name="train", exist_ok=True, seed=0, plots=False, verbose=False, amp=gpu)
+                                name="train", exist_ok=True, seed=0, plots=False, verbose=False, amp=gpu, **extra)
                 break
             except Yield:
                 pass
