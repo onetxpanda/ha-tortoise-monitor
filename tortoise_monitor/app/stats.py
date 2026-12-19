@@ -217,8 +217,8 @@ def build_slides(now=None):
             body = f"On 70°F+ days Pickle averages {_fmt_dur(w_avg)} outside, compared to {_fmt_dur(c_avg)} on cooler days."
         slides.append({"id": "temp_vs_time", "kicker": "PICKLE STATS", "title": "Warm vs. Cool Days", "body": body})
 
-    # 6. Longest Day Outside (7d + today)
-    cand_keys = past7_keys + [today]
+    # 6. Longest Day Outside (past 6 completed days + today = 7-day rolling window, unique weekday names)
+    cand_keys = past7_keys[:6] + [today]
     best = max(
         ((k, by_day[k]["out_s"]) for k in cand_keys if k in by_day and by_day[k]["out_s"] >= 1800),
         key=lambda kv: kv[1],
