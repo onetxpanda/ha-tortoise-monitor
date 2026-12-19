@@ -42,8 +42,11 @@ ACTIVITY_COOLDOWN_S = 300.0     # 5 min dedup for identical consecutive activity
 PATROL_WINDOW_S = 600.0         # 10 min rolling window of yard foot points
 PATROL_MIN_POINTS = 6           # minimum sightings in window to judge patrolling
 PATROL_STEP_MIN_PCT = 1.5       # ignore per-frame jitter smaller than 1.5%
-PATROL_PATH_PCT = 150.0         # cumulative travel >= 150% of frame in 10 min
-PATROL_SPAN_PCT = 30.0          # spatial span >= 30% of frame (not pacing in one spot)
+PATROL_MAX_SPEED_PCT = 3.5      # max tortoise walk speed (%/s); rejects teleporting false positives
+PATROL_CELL_PCT = 8.0           # coarse heatmap grid cell size (% of frame)
+PATROL_MIN_CELLS = 8            # must traverse >= 8 distinct grid cells (linear or circular trail)
+PATROL_PATH_PCT = 150.0         # cumulative smooth travel >= 150% of frame in 10 min
+PATROL_SPAN_PCT = 35.0          # spatial span >= 35% of frame (not pacing in one spot)
 PATROL_COOLDOWN_S = 3600.0      # log "Patrolling the yard" at most once per hour
 POOL_SUSTAIN_S = 15.0           # must stay in soaking pool >= 15s (ignores rim walk-bys)
 POOL_MISS_GRACE_S = 15.0        # tolerate brief missed detection while in pool
@@ -722,10 +725,16 @@ class Manager:
             # Foot point in % of frame (bottom-center of box, matching rules.foot)
             fx, fy = float(bp["cx_pct"]), float(bp["y2_pct"])
 
-            # 1. Patrolling the yard (rolling 10-min trail of new sightings)
+            # 1. Patrolling the yard (speed-filtered 10-min heatmap grid trail)
             if ts > self._yard_last_ts:
                 self._yard_last_ts = ts
-                self._yard_trail.append((ts, fx, fy))
+                if not self._yard_trail:
+                    self._yard_trail.append((ts, fx, fy))
+                else:
+                    pt, px, py = self._yard_trail[-1]
+                    dt = max(1.0, ts - pt)
+                    if dt > 60.0 or math.hypot(fx - px, fy - py) <= max(12.0, PATROL_MAX_SPEED_PCT * dt):
+                        self._yard_trail.append((ts, fx, fy))
             cutoff = ts - PATROL_WINDOW_S
             while self._yard_trail and self._yard_trail[0][0] < cutoff:
                 self._yard_trail.pop(0)
@@ -733,18 +742,20 @@ class Manager:
                 path = 0.0
                 px, py = self._yard_trail[0][1], self._yard_trail[0][2]
                 xs = [px]; ys = [py]
+                cells = {(int(px // PATROL_CELL_PCT), int(py // PATROL_CELL_PCT))}
                 for _, nx, ny in self._yard_trail[1:]:
                     xs.append(nx); ys.append(ny)
                     step = math.hypot(nx - px, ny - py)
                     if step >= PATROL_STEP_MIN_PCT:
                         path += step
                         px, py = nx, ny
+                        cells.add((int(nx // PATROL_CELL_PCT), int(ny // PATROL_CELL_PCT)))
                 span = math.hypot(max(xs) - min(xs), max(ys) - min(ys))
-                if path >= PATROL_PATH_PCT and span >= PATROL_SPAN_PCT:
+                if path >= PATROL_PATH_PCT and span >= PATROL_SPAN_PCT and len(cells) >= PATROL_MIN_CELLS:
                     last_p = self._last_activity_ts_locked(today, "Patrolling the yard")
                     if ts - last_p >= PATROL_COOLDOWN_S:
                         self._record_activity_locked(today, "Patrolling the yard", "patrol", ts)
-                        log_msgs.append(f"activity: Patrolling the yard (path={path:.0f}%, span={span:.0f}%)")
+                        log_msgs.append(f"activity: Patrolling the yard (path={path:.0f}%, span={span:.0f}%, cells={len(cells)})")
 
             # 2. Going swimming (soaking pool zone dwell — manual pool_zone or auto-detected cyan pool)
             pool = _parse_pool_zone((config.cameras().get(y_cam) or {}).get("pool_zone"))
