@@ -517,94 +517,189 @@ function Outline() {
 }
 
 // ── Training ──────────────────────────────────────────────────────────────────
-const STATUS = { proposed: ['Waiting for your approval', 'acc'], approved: ['Approved, waiting to start', 'acc'], running: ['Training', 'acc'],
-  done: ['Finished', 'ok'], failed: ['Failed', 'bad'], stopped: ['Stopped', ''], declined: ['Declined', ''] };
+const STATUS = { proposed: ['Approval', 'acc'], approved: ['Queued', 'acc'], running: ['Training', 'acc'],
+  done: ['Done', 'ok'], failed: ['Failed', 'bad'], stopped: ['Stopped', ''], declined: ['Declined', ''] };
+
+function Delta({ val, prev, lowerBetter }) {
+  if (val == null || prev == null) return null;
+  const d = Math.round(val - prev);
+  if (d === 0) return <span className="delta flat">same</span>;
+  const good = lowerBetter ? d < 0 : d > 0;
+  return <span className={'delta ' + (good ? 'good' : 'warn')}>{d > 0 ? '+' : ''}{d}%</span>;
+}
+
+function DatasetKpi({ k }) {
+  const pos = k.pos || 0, neg = k.neg || 0, tot = pos + neg;
+  const posPct = tot ? (100 * pos) / tot : 0;
+  return <div>
+    <div className="kpi-lbl"><span>Dataset</span><span className="kpi-val">{tot}</span></div>
+    <div className="meter" title={`${pos} with him · ${neg} without him`}>
+      <i className="ok" style={{ width: `${posPct}%` }} />
+      <i className="neg" style={{ width: `${100 - posPct}%` }} />
+    </div>
+    <div className="kpi-sub">
+      <span>{pos}+ / {neg}-</span>
+      {k.train_days ? <span>· {k.train_days}d</span> : null}
+      {k.new ? <span className="pill acc" style={{ fontSize: 11, padding: '0 5px' }}>+{k.new} new</span> : null}
+    </div>
+  </div>;
+}
 
 function RunCard({ r, st, focus, logOpen, log, act, toggleLog }) {
+  const [detOpen, setDetOpen] = useState(!!focus);
   const [label, cls] = STATUS[r.status] || [r.status, ''];
-  const k = r.counts || {}, cfg = r.config, res = r.result || {}, p = r.progress || {};
-  const est = d => r.estimate && r.estimate[d] ? <>about {dur(r.estimate[d].secs)} <span className="mut">({r.estimate[d].measured ? 'from the last run' : 'rough guess'})</span></> : null;
-  const logBtn = <button onClick={() => toggleLog(r.id)}>{logOpen ? 'Hide' : 'Show'} log</button>;
-  const title = `${r.camName} · run ${r.id}`;
-  let body = null;
+  const k = r.counts || {}, cfg = r.config || {}, res = r.result || {}, p = r.progress || {};
+  const title = `#${r.id}`;
+  const devTxt = (res.device || cfg.device) === 'gpu' ? 'GPU' : 'CPU';
+  const specs = [
+    cfg.imgsz ? `${cfg.imgsz}px` : null,
+    res.epochs_run ? `${res.epochs_run}ep` : (cfg.epochs ? `${cfg.epochs}ep` : null),
+    r.status !== 'proposed' ? devTxt : null,
+    res.secs ? dur(res.secs) : null,
+  ].filter(Boolean).join(' · ');
+  const stamp = r.finished ? at(r.finished) : r.started ? at(r.started) : at(r.created);
+  const logBtn = <button style={{ padding: '4px 9px', fontSize: 13 }} onClick={() => toggleLog(r.id)}>{logOpen ? 'Hide log' : 'Log'}</button>;
+  const detBtn = <button style={{ padding: '4px 9px', fontSize: 13 }} onClick={() => setDetOpen(v => !v)}>{detOpen ? 'Details ▴' : 'Details ▾'}</button>;
+
+  let visual = null;
+  let actions = null;
+
   if (r.status === 'proposed') {
     const on = (st.servers || []).filter(s => s.online), gpuOn = on.filter(s => s.gpus > 0);
-    body = <>
-      <p>On a training server's CPU: {est('cpu')}</p><p>On a GPU: {est('gpu')} once it has a card</p>
-      <p className="mut">{!on.length ? 'No training server is online: an approved run waits for one (add one under Training servers).'
-        : `Online: ${on.map(s => s.name + (s.gpus ? ` (${s.gpus} GPU${s.gpus > 1 ? 's' : ''})` : ' (CPU only)')).join(', ')}. A GPU run waits for the card's holder to hand it over (Basalt does after its current request), keeps it until it's done — minutes — then gives it back. Force on the Arbiter page stops it; it carries on from its last epoch.`}</p>
-      <div className="row">
-        <button className="yes" onClick={() => act(r.id, 'approve', { device: 'cpu' })}>Approve — train on CPU</button>
-        <button className="yes" disabled={!gpuOn.length} onClick={() => act(r.id, 'approve', { device: 'gpu' })}>Approve — train on GPU</button>
-        <button onClick={() => act(r.id, 'decline')}>Decline</button>
+    const estG = r.estimate && r.estimate.gpu ? ` (~${dur(r.estimate.gpu.secs)})` : '';
+    const estC = r.estimate && r.estimate.cpu ? ` (~${dur(r.estimate.cpu.secs)})` : '';
+    visual = <div className="run-kpis">
+      <DatasetKpi k={k} />
+      <div>
+        <div className="kpi-lbl"><span>Servers</span><span className="kpi-val">{on.length ? on.map(s => s.name).join(', ') : 'None'}</span></div>
+        <div className="kpi-sub">{!on.length ? <span className="err">No training server online</span> : `${gpuOn.length} GPU ready`}</div>
       </div>
+      <div>
+        <div className="kpi-lbl"><span>Test split</span><span className="kpi-val">{k.test || 0}</span></div>
+        <div className="kpi-sub">{k.test ? `${k.test_pos || 0}+ / ${(k.test || 0) - (k.test_pos || 0)}-` : 'No holdout yet'}</div>
+      </div>
+    </div>;
+    actions = <>
+      <button className="yes" disabled={!gpuOn.length} onClick={() => act(r.id, 'approve', { device: 'gpu' })}>Approve GPU{estG}</button>
+      <button className="yes" onClick={() => act(r.id, 'approve', { device: 'cpu' })}>Approve CPU{estC}</button>
+      <button onClick={() => act(r.id, 'decline')}>Decline</button>
     </>;
   } else if (r.status === 'approved') {
-    body = <>
-      <p className="mut">Waiting for a training server with a free {cfg.device === 'gpu' ? 'GPU' : 'CPU'}.</p>
-      {r.estimate && <p>Estimated time: {est(cfg.device || 'cpu')}</p>}
-      <div className="row"><button onClick={() => act(r.id, 'stop')}>Cancel</button></div>
-    </>;
+    visual = <div className="run-kpis">
+      <DatasetKpi k={k} />
+      <div style={{ gridColumn: 'span 2' }}>
+        <div className="kpi-lbl"><span>Queued</span><span className="kpi-val">{cfg.device === 'gpu' ? 'Waiting for GPU' : 'Waiting for CPU'}</span></div>
+        <div className="kpi-sub">{r.estimate && r.estimate[cfg.device || 'cpu'] ? `Est. ${dur(r.estimate[cfg.device || 'cpu'].secs)}` : 'Starts automatically when server is free'}</div>
+      </div>
+    </div>;
+    actions = <button onClick={() => act(r.id, 'stop')}>Cancel</button>;
   } else if (r.status === 'running') {
     const es = p.epoch_secs || [], per = es.length ? es[es.length - 1] : null, L = p.lease;
-    body = <>
-      <p>{r.server_name ? `On ${r.server_name} · ` : ''}{p.epoch ? <>Epoch <b>{p.epoch}</b> of {p.epochs}</> : (p.phase || 'Starting')}</p>
-      {L && <p>{L.state === 'waiting' ? <><span className="pill acc">Waiting for {L.card}</span> held by {L.holder || 'another program'}; Arbiter asks it to hand the card over once its current work is done (since {at(L.since)})</>
-        : L.state === 'holding' ? <><span className="pill ok">On {L.card}</span> since {at(L.since)}{L.asked_by ? ` · ${L.asked_by} asked for it at ${at(L.asked_at)}; finishing first` : ''}</>
-        : L.state === 'no arbiter' ? <><span className="pill bad">On {L.card} without a lease</span> the arbiter isn't running</> : null}</p>}
-      {per && p.epoch ? <p className="mut">Last epoch took {dur(per)} · about {dur(per * (p.epochs - p.epoch))} left if it runs every epoch</p> : null}
-      {p.at ? <p className="mut">Updated {at(p.at)}</p> : null}
-      <div className="row"><button onClick={() => act(r.id, 'stop')}>Stop</button>{logBtn}</div>
-    </>;
+    const epPct = p.epoch && p.epochs ? Math.round(100 * p.epoch / p.epochs) : 0;
+    const eta = per && p.epoch && p.epochs ? dur(per * (p.epochs - p.epoch)) : null;
+    visual = <div className="run-kpis">
+      <div style={{ gridColumn: 'span 2' }}>
+        <div className="kpi-lbl">
+          <span>{p.epoch ? `Epoch ${p.epoch} / ${p.epochs}` : (p.phase || 'Starting')}</span>
+          <span className="kpi-val">{p.epoch ? `${epPct}%` : '…'}</span>
+        </div>
+        <div className="meter"><i className="acc" style={{ width: `${Math.max(4, epPct)}%` }} /></div>
+        <div className="kpi-sub">
+          {L && L.state === 'waiting' && <span className="pill acc" style={{ fontSize: 11 }}>Waiting for {L.card} ({L.holder || 'busy'})</span>}
+          {L && L.state === 'holding' && <span className="pill ok" style={{ fontSize: 11 }}>{L.card}{r.server_name ? ` · ${r.server_name}` : ''}</span>}
+          {L && L.state === 'no arbiter' && <span className="pill bad" style={{ fontSize: 11 }}>{L.card} (no lease)</span>}
+          {eta && <span>~{eta} left</span>}
+          {per ? <span>· {dur(per)}/ep</span> : null}
+        </div>
+      </div>
+      <DatasetKpi k={k} />
+    </div>;
+    actions = <button onClick={() => act(r.id, 'stop')}>Stop</button>;
   } else if (r.status === 'done') {
     const T = res.test, t = T && T.this, u = T && T.in_use;
-    body = <>
-      {t ? <>
-        <p>Test days, frames with him: this run found <b>{t.found} of {t.with_him}</b> ({pct(t.found, t.with_him)}){u ? <> · run {u.run}, then in use, found <b>{u.found}</b> ({pct(u.found, u.with_him)})</> : null}</p>
-        <p>Test days, frames without him: this run false alarm in <b>{t.false_alarms} of {t.without_him}</b> ({pct(t.false_alarms, t.without_him)}){u ? <> · run {u.run}: <b>{u.false_alarms}</b> ({pct(u.false_alarms, u.without_him)})</> : null}</p>
-        {u && u.trained_on_test ? <p className="mut">Run {u.run} trained on {u.trained_on_test} of these frames</p> : null}
-      </> : res.with_him != null ? <>
-        <p>Held-out frames with him: found <b>{res.found} of {res.with_him}</b> ({pct(res.found, res.with_him)})</p>
-        <p>Held-out frames without him: false alarm in <b>{res.false_alarms} of {res.without_him}</b> ({pct(res.false_alarms, res.without_him)})</p>
-      </> : null}
-      {T && T.error && <p className="err">Scoring on the test days failed: {T.error}</p>}
-      <p className="mut">At confidence {res.conf} · {res.epochs_run} epochs in {dur(res.secs)} on {res.device === 'gpu' ? 'a GPU' : 'the CPU'}</p>
-      <div className="row">{r.in_use ? <button onClick={() => act(r.id, 'unuse')}>Stop using</button> : <button className="pri" onClick={() => act(r.id, 'use')}>Use this detector</button>}{logBtn}</div>
-    </>;
+    const found = t ? t.found : res.found, withHim = t ? t.with_him : res.with_him;
+    const fa = t ? t.false_alarms : res.false_alarms, withoutHim = t ? t.without_him : res.without_him;
+    const fPct = withHim ? Math.round(100 * found / withHim) : null;
+    const uFPct = u && u.with_him ? Math.round(100 * u.found / u.with_him) : null;
+    const faPct = withoutHim ? Math.round(100 * fa / withoutHim) : null;
+    const uFaPct = u && u.without_him ? Math.round(100 * u.false_alarms / u.without_him) : null;
+    visual = <div className="run-kpis">
+      <div title="Scored on held-out test frames not used in training">
+        <div className="kpi-lbl"><span>Test · Found</span><span className="kpi-val">{fPct != null ? `${fPct}%` : '—'}</span></div>
+        <div className="meter"><i className={fPct != null && fPct >= 80 ? 'ok' : 'acc'} style={{ width: `${fPct || 0}%` }} /></div>
+        <div className="kpi-sub">
+          {withHim ? <><span>{found}/{withHim}</span><Delta val={fPct} prev={uFPct} />{u ? <span>vs #{u.run}</span> : null}</> : <span>No test split</span>}
+        </div>
+      </div>
+      <div title="False positives on held-out negative test frames">
+        <div className="kpi-lbl"><span>Test · False alarms</span><span className="kpi-val">{faPct != null ? `${faPct}%` : '—'}</span></div>
+        <div className="meter"><i className={fa ? 'bad' : 'ok'} style={{ width: `${faPct || 0}%` }} /></div>
+        <div className="kpi-sub">
+          {withoutHim ? <><span>{fa}/{withoutHim}</span><Delta val={faPct} prev={uFaPct} lowerBetter />{u ? <span>vs #{u.run}</span> : null}</> : <span>No negatives in test</span>}
+        </div>
+      </div>
+      <DatasetKpi k={k} />
+    </div>;
+    actions = r.in_use
+      ? <button onClick={() => act(r.id, 'unuse')}>Stop using</button>
+      : <button className="pri" onClick={() => act(r.id, 'use')}>Use this detector</button>;
   } else if (r.status === 'failed') {
-    body = <><p className="err">{res.error || 'Failed'}</p><div className="row">{logBtn}</div></>;
+    visual = <p className="err" style={{ margin: '4px 0' }}>{res.error || 'Failed'}</p>;
+  } else if (k.pos !== undefined) {
+    visual = <div className="run-kpis"><DatasetKpi k={k} /></div>;
   }
+
   return (
-    <div className="card">
-      <h3>{focus ? title : <a href={`#training/${r.id}`} style={{ color: 'inherit' }}>{title}</a>} <span className={'pill ' + cls}>{label}</span>{r.in_use && <> <span className="pill ok">In use</span></>}</h3>
-      <p className="mut">Proposed {at(r.created)}{r.decided ? ' · decided ' + at(r.decided) : ''}{r.started ? ' · started ' + at(r.started) : ''}{r.finished ? ' · ended ' + at(r.finished) : ''}</p>
-      {k.pos !== undefined && <>
-        <p>Frames with him: <b>{k.pos}</b> ({k.pos_you} checked by you) · without him: <b>{k.neg}</b> ({k.neg_you} checked by you)</p>
-        {k.in_use_run != null && <p className="mut">From run {k.in_use_run}, the detector in use: {k.from_in_use} · new, that it misses or isn't sure about: {k.new} · left out, that it already gets right: {k.known}{k.waiting ? ` · not yet looked at by it: ${k.waiting}` : ''}{k.neg_event ? ` · from Frigate events: ${k.neg_event}` : ''}</p>}
-        {(k.pos_all > k.pos || k.neg_all > k.neg) && <p className="mut">Made diverse from {k.pos_all} with him and {k.neg_all ?? k.neg} without: with him, one per hour for each part of the picture (none where he hasn't moved in 2 hours); without him, an empty scene once per 20 minutes and each look-alike once per hour. Your answers count first.</p>}
-        {k.split === 'test days' ? <p className="mut">Test days: {k.test_days.length ? `${k.test_days.map(fmtDay).join(', ')} · ${k.test} full frames (${k.test_pos} with him)` : 'none'}{k.left_out != null ? ` · uncertain, not used: ${k.left_out}` : ''}</p>
-        : k.val != null && <p className="mut">{k.split === 'days'
-          ? `Tested on ${k.val_days.length} whole day${k.val_days.length === 1 ? '' : 's'} it never trains on: ${k.val} frames (${k.val_pos} with him) from ${k.val_days.map(fmtDay).join(', ')}`
-          : k.split === 'hours' ? `Held out for testing: ${k.val} (${k.val_pos} with him), whole hours — only one day with him so far, so it can't be tested on another day`
-          : `Held out for testing: ${k.val} (${k.val_pos} with him)`}{k.left_out != null ? ` · uncertain, not used: ${k.left_out}` : ''}</p>}
-        {k.train_days ? <p className="mut">Trains on frames with him from {k.train_days} day{k.train_days === 1 ? '' : 's'}{k.capped && Object.keys(k.capped).length ? ` · capped so no day outweighs the rest: ${Object.entries(k.capped).map(([d, ab]) => `${fmtDay(d)} ${ab[0]} → ${ab[1]}`).join(', ')}` : ''}</p> : null}
-      </>}
-      <p className="mut">YOLO11n starting from COCO weights · {cfg.imgsz} px · {cfg.patience != null ? `up to ${cfg.epochs} epochs (stopped after ${cfg.patience} without gain by ultralytics' own metrics)` : `${cfg.epochs} epochs, keeps the last`}{r.status !== 'proposed' ? ` · on ${cfg.device === 'gpu' ? 'a GPU' : 'a CPU'}${r.server_name ? ' of ' + r.server_name : ''}` : ''}</p>
-      {body}
-      {logOpen && <pre>{log || res.log || p.log || '(empty)'}</pre>}
+    <div className="card run-card">
+      <div className="run-hd">
+        <div className="run-hd-l">
+          <span className="pill">{r.camName}</span>
+          {focus ? <span className="run-id">{title}</span> : <a className="run-id" href={`#training/${r.id}`}>{title}</a>}
+          {r.in_use ? <span className="pill ok">In use</span> : <span className={'pill ' + cls}>{label}</span>}
+        </div>
+        <div className="run-hd-r">
+          {specs && <span className="run-meta">{specs}</span>}
+          <span className="run-meta">· {stamp}</span>
+        </div>
+      </div>
+      {visual}
+      {res.test && res.test.error && <p className="err" style={{ margin: '6px 0 0', fontSize: 13 }}>Test scoring error: {res.test.error}</p>}
+      <div className="run-ft">
+        <div className="row" style={{ marginTop: 0, gap: 6 }}>{actions}</div>
+        <div className="row" style={{ marginTop: 0, gap: 6 }}>{detBtn}{r.status !== 'proposed' && r.status !== 'approved' && logBtn}</div>
+      </div>
+      {detOpen && <div className="run-det">
+        <div><b>Timeline:</b> proposed {at(r.created)}{r.started ? ` · started ${at(r.started)}` : ''}{r.finished ? ` · ended ${at(r.finished)}` : ''}</div>
+        <div><b>Model:</b> YOLO11n · {cfg.imgsz}px · {cfg.epochs}ep{res.conf != null ? ` · conf ${res.conf}` : ''}{r.server_name ? ` · ${r.server_name}` : ''}</div>
+        {k.pos !== undefined && <div><b>Frames:</b> {k.pos} Him ({k.pos_you} human) · {k.neg} Not him ({k.neg_you} human){k.train_days ? ` · ${k.train_days} days` : ''}</div>}
+        {k.in_use_run != null && <div><b>Incremental vs #{k.in_use_run}:</b> kept {k.from_in_use} · +{k.new} new · {k.known} known{k.waiting ? ` · ${k.waiting} waiting` : ''}</div>}
+        {k.test_days && k.test_days.length > 0 && <div><b>Test days:</b> {k.test_days.map(fmtDay).join(', ')} ({k.test} frames: {k.test_pos}+ / {(k.test || 0) - (k.test_pos || 0)}-)</div>}
+        {k.capped && Object.keys(k.capped).length > 0 && <div><b>Day caps:</b> {Object.entries(k.capped).map(([d, ab]) => `${fmtDay(d)} ${ab[0]}→${ab[1]}`).join(', ')}</div>}
+      </div>}
+      {logOpen && <pre style={{ marginTop: 8 }}>{log || res.log || p.log || '(empty)'}</pre>}
     </div>
   );
 }
 
 function TestDays({ tests }) {
-  return <div className="card">
-    <h3>Test days</h3>
-    {Object.entries(tests).map(([cam, t]) => <div key={cam}>
-      <p><b>{t.camName}</b>: {t.test_days.length ? <>{t.test_days.map(fmtDay).join(', ')} · full frames: {t.test_pos} with him{t.test_night_pos != null ? ` (${t.test_night_pos} at night)` : ''} in {t.test_spots} of the {t.spots} parts of the picture he's been in · {t.test_neg} without him{t.test_night_neg != null ? ` (${t.test_night_neg} at night)` : ''}{Object.keys(t.test_events).length ? ` · Frigate events: ${Object.entries(t.test_events).map(([l, n]) => `${l} ${n}`).join(', ')}` : ''}{t.test_snaps_unused ? ` · event snapshots from these days, not used: ${t.test_snaps_unused}` : ''}</>
-        : 'none yet: no full frames labelled'}</p>
-      {t.test_in_use && t.test_days.length ? <p>Detector in use (run {t.in_use_run}): found him in <b>{t.test_in_use.found} of {t.test_in_use.with_him}</b> ({pct(t.test_in_use.found, t.test_in_use.with_him)}) · false alarm in <b>{t.test_in_use.false_alarms} of {t.test_in_use.without_him}</b> ({pct(t.test_in_use.false_alarms, t.test_in_use.without_him)}){t.test_in_use.waiting ? ` · not yet looked at: ${t.test_in_use.waiting}` : ''}</p> : null}
-      <p className="mut">{t.test_fixed ? `Fixed since run ${t.test_since_run}` : 'Fixed when the next run is approved'}{t.test_in_use_trained ? ` · the detector in use trained on ${t.test_in_use_trained} of these frames` : ''}</p>
-    </div>)}
+  return <div className="test-grid">
+    {Object.entries(tests).map(([cam, t]) => {
+      const iu = t.test_in_use;
+      const fPct = iu && iu.with_him ? Math.round(100 * iu.found / iu.with_him) : null;
+      const faPct = iu && iu.without_him ? Math.round(100 * iu.false_alarms / iu.without_him) : null;
+      return <div key={cam} className="test-tile">
+        <div className="test-tile-hd">
+          <span>{t.camName}</span>
+          {t.in_use_run != null ? <span className="pill ok" style={{ fontSize: 11 }}>Run #{t.in_use_run}</span> : <span className="pill" style={{ fontSize: 11 }}>No model</span>}
+        </div>
+        {t.test_days.length ? <>
+          <div className="kpi-lbl"><span>Test Found</span><span>{fPct != null ? `${fPct}% (${iu.found}/${iu.with_him})` : `${t.test_pos}+ / ${t.test_neg}-`}</span></div>
+          {fPct != null && <div className="meter"><i className={fPct >= 80 ? 'ok' : 'acc'} style={{ width: `${fPct}%` }} /></div>}
+          {faPct != null && <div className="kpi-sub"><span>False alarms: {faPct}% ({iu.false_alarms}/{iu.without_him})</span>{iu.waiting ? <span>· {iu.waiting} waiting</span> : null}</div>}
+          <div className="kpi-sub">{t.test_days.map(fmtDay).join(' · ')}</div>
+        </> : <div className="kpi-sub">No test holdout yet</div>}
+      </div>;
+    })}
   </div>;
 }
 
@@ -612,6 +707,8 @@ function Training({ focus }) {
   const { ov, loadOv } = useApp();
   const [st, setSt] = useState(null);
   const [err, setErr] = useState('');
+  const [camFilter, setCamFilter] = useState('all');
+  const [hideOld, setHideOld] = useState(true);
   const [open, setOpen] = useState(() => new Set(focus ? [focus] : []));
   const [logs, setLogs] = useState({});
   const openRef = useRef(open);
@@ -637,17 +734,26 @@ function Training({ focus }) {
   }
   async function propose(cam) { try { setSt(await api('api/runs/propose', { cam })); loadOv(); } catch (e) { toast(e.message); } }
 
-  const runs = st ? (focus ? st.runs.filter(r => r.id === focus) : st.runs) : [];
+  const allRuns = st ? (focus ? st.runs.filter(r => r.id === focus) : st.runs) : [];
+  const hiddenCount = focus ? 0 : allRuns.filter(r => (camFilter === 'all' || r.camera === camFilter) && (r.status === 'declined' || r.status === 'stopped')).length;
+  const runs = focus ? allRuns : allRuns.filter(r => (camFilter === 'all' || r.camera === camFilter) && (!hideOld || (r.status !== 'declined' && r.status !== 'stopped')));
+  const cams = camsOf(ov);
   return <>
-    <h2>{focus ? (runs.length ? `Training · ${runs[0].camName} run ${focus}` : 'Training') : 'Training · all runs'}</h2>
-    {!focus && <div className="row" style={{ marginBottom: 10 }}>
-      {camsOf(ov).map(c => <button key={c} onClick={() => propose(c)}>Propose a {camName(ov, c).toLowerCase()} run</button>)}
-      <span className="mut">A run is also proposed for a camera once its review queue is clear and 25 more frames teach the detector in use something. Nothing trains until you approve it.</span>
+    <h2>{focus ? (runs.length ? `Training · ${runs[0].camName} #${focus}` : 'Training') : 'Training · all runs'}</h2>
+    {!focus && <div className="row" style={{ justifyContent: 'space-between', marginBottom: 10 }}>
+      <span className="seg" style={{ marginLeft: 0 }}>
+        <button className={camFilter === 'all' ? 'on' : ''} onClick={() => setCamFilter('all')}>All</button>
+        {cams.map(c => <button key={c} className={camFilter === c ? 'on' : ''} onClick={() => setCamFilter(c)}>{camName(ov, c)}</button>)}
+      </span>
+      <div className="row" style={{ gap: 6 }}>
+        {hiddenCount > 0 && <button style={{ fontSize: 13 }} onClick={() => setHideOld(v => !v)}>{hideOld ? `Show ${hiddenCount} stopped/declined` : 'Hide stopped/declined'}</button>}
+        {cams.map(c => <button key={c} style={{ fontSize: 13 }} onClick={() => propose(c)}>+ {camName(ov, c)}</button>)}
+      </div>
     </div>}
     {!focus && st && st.tests && <TestDays tests={st.tests} />}
     {err && !st ? <div className="card"><p className="err">Couldn't load the runs: {err}</p></div>
       : !st ? <p className="mut">Loading…</p>
-      : !runs.length ? <div className="card"><p>{focus ? 'No such run.' : 'No runs here. A first run is proposed for a camera once its review queue is clear and it has 150 frames with him, or propose one yourself.'}</p></div>
+      : !runs.length ? <div className="card"><p className="mut">{focus ? 'No such run.' : 'No runs match this filter.'}</p></div>
       : runs.map(r => <RunCard key={r.id} r={r} st={st} focus={focus} logOpen={open.has(r.id)} log={logs[r.id]} act={act} toggleLog={toggleLog} />)}
   </>;
 }
