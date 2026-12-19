@@ -347,16 +347,16 @@ class Manager:
                 self.mqtt.attributes("thermal_position", {"valid": True, "x_pct": sx, "y_pct": sy, **bp,
                                                           "spot_shifted": shifted, "spot_occluded": False,
                                                           "score": t_st["score"], "camera": t_cam, "ts": t_st["ts"]})
-                self._push_thermal_spot(sx, sy, True, now)
+                self._push_thermal_spot(sx, sy, True, now, box_pct=bp)
             else:
                 self.mqtt.state("thermal_position", "occluded")
                 self.mqtt.attributes("thermal_position", {"valid": False, **bp, "spot_occluded": True,
                                                           "score": t_st["score"], "camera": t_cam, "ts": t_st["ts"]})
-                self._push_thermal_spot(0.0, 0.0, False, now)
+                self._push_thermal_spot(0.0, 0.0, False, now, box_pct=bp)
         elif by_role.get("thermal"):
             self.mqtt.state("thermal_position", "none")
             self.mqtt.attributes("thermal_position", {"valid": False})
-            self._push_thermal_spot(0.0, 0.0, False, now)
+            self._push_thermal_spot(0.0, 0.0, False, now, box_pct=None)
         with self.lock:
             cur = self.location["place"] if self.location else None
             new = "house" if house else "outside" if walls else "out" if house is False and cur != "outside" else cur
@@ -375,28 +375,38 @@ class Manager:
         srcs = sorted({st["device"] for st in self.cams.values() if st["ts"] and now - st["ts"] < STALE_S and st["device"]})
         self.mqtt.state("detector", "; ".join(srcs) if srcs else "not running")
 
-    def _push_thermal_spot(self, x_pct, y_pct, valid, now):
-        """Notify ESPHome's dynamic tracked spot (throttled keepalive while valid; immediate on transition)."""
+    def _push_thermal_spot(self, x_pct, y_pct, valid, now, box_pct=None):
+        """Notify ESPHome's dynamic tracked spot or box (throttled keepalive while valid; immediate on transition)."""
         svc = (config.options().get("thermal_track_service") or "").strip()
         if not svc:
             return
+        use_box = "track_box" in svc
+        eff_valid = bool(box_pct) if use_box else bool(valid)
+        key = ((box_pct["x1_pct"], box_pct["y1_pct"], box_pct["x2_pct"], box_pct["y2_pct"]) if (use_box and box_pct)
+               else (x_pct, y_pct))
         with self.lock:
-            if valid:
-                moved = (self._thermal_pushed_xy is None or
-                         abs(x_pct - self._thermal_pushed_xy[0]) >= 0.5 or
-                         abs(y_pct - self._thermal_pushed_xy[1]) >= 0.5)
+            if eff_valid:
+                moved = (self._thermal_pushed_xy is None or len(self._thermal_pushed_xy) != len(key) or
+                         any(abs(a - b) >= 0.5 for a, b in zip(key, self._thermal_pushed_xy)))
                 if self._thermal_valid and not moved and now - self._thermal_pushed_at < 15.0:
                     return
                 self._thermal_valid = True
                 self._thermal_pushed_at = now
-                self._thermal_pushed_xy = (x_pct, y_pct)
+                self._thermal_pushed_xy = key
             else:
                 if not self._thermal_valid:
                     return
                 self._thermal_valid = False
                 self._thermal_pushed_at = now
                 self._thermal_pushed_xy = None
-        payload = {"x_pct": float(x_pct), "y_pct": float(y_pct), "valid": bool(valid)}
+        if use_box:
+            if eff_valid and box_pct:
+                payload = {"x1_pct": float(box_pct["x1_pct"]), "y1_pct": float(box_pct["y1_pct"]),
+                           "x2_pct": float(box_pct["x2_pct"]), "y2_pct": float(box_pct["y2_pct"]), "valid": True}
+            else:
+                payload = {"x1_pct": 0.0, "y1_pct": 0.0, "x2_pct": 0.0, "y2_pct": 0.0, "valid": False}
+        else:
+            payload = {"x_pct": float(x_pct), "y_pct": float(y_pct), "valid": bool(valid)}
         threading.Thread(target=ha.call_service, args=(svc, payload), daemon=True).start()
 
     def set_location(self, place, why):
