@@ -39,6 +39,15 @@ SLEEP_WAKE_DIST = 6.0        # % of frame: sustained shift > 6% reverses a late-
 SLEEP_WAKE_SUSTAIN_S = 45.0  # must stay shifted at least this long to cancel bedtime
 SLEEP_MISS_TOLERANCE_S = 180.0  # tolerate brief missed house detections without resetting stillness
 ACTIVITY_COOLDOWN_S = 300.0     # 5 min dedup for identical consecutive activity events
+PATROL_WINDOW_S = 600.0         # 10 min rolling window of yard foot points
+PATROL_MIN_POINTS = 6           # minimum sightings in window to judge patrolling
+PATROL_STEP_MIN_PCT = 1.5       # ignore per-frame jitter smaller than 1.5%
+PATROL_PATH_PCT = 150.0         # cumulative travel >= 150% of frame in 10 min
+PATROL_SPAN_PCT = 30.0          # spatial span >= 30% of frame (not pacing in one spot)
+PATROL_COOLDOWN_S = 3600.0      # log "Patrolling the yard" at most once per hour
+POOL_SUSTAIN_S = 15.0           # must stay in soaking pool >= 15s (ignores rim walk-bys)
+POOL_MISS_GRACE_S = 15.0        # tolerate brief missed detection while in pool
+POOL_COOLDOWN_S = 1800.0        # log "Going swimming" at most once per 30 min
 
 
 def server_fresh_s():
@@ -68,6 +77,36 @@ def _parse_exclude_zones(raw):
         except Exception:
             return []
     return raw if isinstance(raw, list) else []
+
+
+def _parse_pool_zone(raw):
+    """Parse pool_zone config: [cx, cy, rx, ry] ellipse in % or [[x, y], ...] polygon in %."""
+    if not raw:
+        return None
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return None
+    if not isinstance(raw, list) or not raw:
+        return None
+    if len(raw) == 4 and all(isinstance(v, (int, float)) for v in raw):
+        return ("ellipse", [float(v) for v in raw])
+    if len(raw) >= 3 and isinstance(raw[0], list):
+        return ("poly", raw)
+    return None
+
+
+def _point_in_pool(x, y, pool):
+    if not pool:
+        return False
+    kind, data = pool
+    if kind == "ellipse":
+        cx, cy, rx, ry = data
+        if rx <= 0 or ry <= 0:
+            return False
+        return ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 <= 1.0
+    return _point_in_zone(x, y, data)
 
 
 def _point_in_zone(x, y, zone):
@@ -201,6 +240,10 @@ class Manager:
         self.awake = db.kv_get("awake_state", None)          # {"date", "awake", "woke_at", "reason", "anchor", "moved_since"}
         self.asleep = db.kv_get("asleep_state", None)        # {"date", "asleep", "asleep_at", "reason", "anchor", "still_since", "last_box_ts", "moved_since"}
         self.activity = db.kv_get("activity_log", None)      # {"date", "events": [{"text", "kind", "ts"}]}
+        self._yard_trail = []                                # [(ts, fx_pct, fy_pct)] rolling 10-min window
+        self._yard_last_ts = 0.0
+        self._pool_since = None
+        self._pool_last_in = 0.0
         self._thermal_valid = False
         self._thermal_pushed_at = 0.0
         self._thermal_pushed_xy = None
@@ -354,6 +397,7 @@ class Manager:
                              ("yard", y_hit[1]["box_pct"]) if y_hit else (None, None))
         self._update_awake(now, obs_role, obs_box)
         self._update_asleep(now, obs_role, obs_box)
+        self._update_yard_activities(now, y_hit)
         t_hit = next(((c_name, st) for c_name, st in self.cams.items()
                       if rules.role(c_name) == "thermal" and st["ts"] and now - st["ts"] < STALE_S and st.get("box_pct")), None)
         if t_hit:
@@ -622,6 +666,69 @@ class Manager:
         else:
             payload = {"x_pct": float(x_pct), "y_pct": float(y_pct), "valid": bool(valid)}
         threading.Thread(target=ha.call_service, args=(svc, payload), daemon=True).start()
+
+    def _last_activity_ts_locked(self, today, text):
+        st, _ = self._ensure_activity_today_locked(today)
+        for e in reversed(st["events"]):
+            if e.get("text") == text:
+                return float(e["ts"])
+        return 0.0
+
+    def _update_yard_activities(self, now, y_hit):
+        """Detect 'Patrolling the yard' (sustained multi-area yard travel) and
+        'Going swimming' (sustained presence inside the configured soaking pool zone)."""
+        today = datetime.fromtimestamp(now).astimezone().strftime("%Y-%m-%d")
+        log_msgs = []
+        with self.lock:
+            if y_hit is None:
+                if self._pool_since is not None and (now - self._pool_last_in) > POOL_MISS_GRACE_S:
+                    self._pool_since = None
+                return
+            y_cam, y_st = y_hit
+            ts = float(y_st["ts"])
+            bp = y_st["box_pct"]
+            # Foot point in % of frame (bottom-center of box, matching rules.foot)
+            fx, fy = float(bp["cx_pct"]), float(bp["y2_pct"])
+
+            # 1. Patrolling the yard (rolling 10-min trail of new sightings)
+            if ts > self._yard_last_ts:
+                self._yard_last_ts = ts
+                self._yard_trail.append((ts, fx, fy))
+            cutoff = ts - PATROL_WINDOW_S
+            while self._yard_trail and self._yard_trail[0][0] < cutoff:
+                self._yard_trail.pop(0)
+            if len(self._yard_trail) >= PATROL_MIN_POINTS:
+                path = 0.0
+                px, py = self._yard_trail[0][1], self._yard_trail[0][2]
+                xs = [px]; ys = [py]
+                for _, nx, ny in self._yard_trail[1:]:
+                    xs.append(nx); ys.append(ny)
+                    step = math.hypot(nx - px, ny - py)
+                    if step >= PATROL_STEP_MIN_PCT:
+                        path += step
+                        px, py = nx, ny
+                span = math.hypot(max(xs) - min(xs), max(ys) - min(ys))
+                if path >= PATROL_PATH_PCT and span >= PATROL_SPAN_PCT:
+                    last_p = self._last_activity_ts_locked(today, "Patrolling the yard")
+                    if ts - last_p >= PATROL_COOLDOWN_S:
+                        self._record_activity_locked(today, "Patrolling the yard", "yard", ts)
+                        log_msgs.append(f"activity: Patrolling the yard (path={path:.0f}%, span={span:.0f}%)")
+
+            # 2. Going swimming (soaking pool zone dwell)
+            pool = _parse_pool_zone((config.cameras().get(y_cam) or {}).get("pool_zone"))
+            if pool and _point_in_pool(fx, fy, pool):
+                self._pool_last_in = now
+                if self._pool_since is None:
+                    self._pool_since = ts
+                elif (ts - self._pool_since) >= POOL_SUSTAIN_S:
+                    last_s = self._last_activity_ts_locked(today, "Going swimming")
+                    if ts - last_s >= POOL_COOLDOWN_S:
+                        self._record_activity_locked(today, "Going swimming", "pool", self._pool_since)
+                        log_msgs.append(f"activity: Going swimming ({fx:.1f}%, {fy:.1f}%)")
+            elif self._pool_since is not None and (now - self._pool_last_in) > POOL_MISS_GRACE_S:
+                self._pool_since = None
+        for m in log_msgs:
+            self.log(m)
 
     def _ensure_activity_today_locked(self, today):
         """Ensure self.activity is initialized for `today`; seed already-known wake/bedtime
