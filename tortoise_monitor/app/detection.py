@@ -492,7 +492,7 @@ class Manager:
                     st["reason"] = None
                     save = True
                     log_msg = "asleep: woke back up (left house)"
-                    self._remove_activity_kind_locked(today, "night")
+                    self._convert_bedtime_to_nap_locked(today)
                 if st.get("anchor") is not None or st.get("still_since") is not None:
                     st["anchor"] = None
                     st["still_since"] = None
@@ -519,7 +519,7 @@ class Manager:
                             st["moved_since"] = None
                             save = True
                             log_msg = f"asleep: woke back up (moved {dist:.1f}% from anchor)"
-                            self._remove_activity_kind_locked(today, "night")
+                            self._convert_bedtime_to_nap_locked(today)
                     else:
                         st["moved_since"] = None
                         st["last_box_ts"] = now
@@ -629,6 +629,19 @@ class Manager:
         if len(evs) > 24:
             del evs[:-24]
         db.kv_set("activity_log", st)
+
+    def _convert_bedtime_to_nap_locked(self, today):
+        """Called with self.lock held. Turns an earlier 'Went to bed' into 'Took a nap'
+        when he wakes back up later in the afternoon."""
+        st, _ = self._ensure_activity_today_locked(today)
+        changed = False
+        for e in st["events"]:
+            if e.get("kind") == "night":
+                e["text"] = "Took a nap"
+                e["kind"] = "nap"
+                changed = True
+        if changed:
+            db.kv_set("activity_log", st)
 
     def _remove_activity_kind_locked(self, today, kind):
         """Called with self.lock held. Removes all events of `kind` for today (e.g. nap reversal)."""
