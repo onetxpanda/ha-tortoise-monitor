@@ -738,12 +738,12 @@ class Manager:
                     self._pool_logged = False
                 elif not self._pool_logged and (ts - self._pool_since) >= POOL_SUSTAIN_S:
                     self._pool_logged = True
-                    if self._record_activity_locked(today, "Going swimming", "pool", self._pool_since):
+                    if self._record_activity_locked(today, "Went swimming", "pool", self._pool_since):
                         swims = [float(t) for t in (db.kv_get("swim_history", []) or []) if now - float(t) <= 14 * 86400]
                         if not any(abs(float(self._pool_since) - t) < 600.0 for t in swims):
                             swims.append(float(self._pool_since))
                             db.kv_set("swim_history", swims)
-                        log_msgs.append(f"activity: Going swimming ({fx:.1f}%, {fy:.1f}%)")
+                        log_msgs.append(f"activity: Went swimming ({fx:.1f}%, {fy:.1f}%)")
             elif self._pool_since is not None and (now - self._pool_last_in) > POOL_MISS_GRACE_S:
                 self._pool_since = None
                 self._pool_logged = False
@@ -790,6 +790,9 @@ class Manager:
             for e in sorted(st["events"], key=lambda x: float(x.get("ts", 0))):
                 if e.get("text") == "Went for a walk":
                     e["text"] = "Went outside"
+                    migrated = True
+                if e.get("text") == "Going swimming":
+                    e["text"] = "Went swimming"
                     migrated = True
                 if e.get("text") == "Patrolling the yard" and e.get("kind") != "patrol":
                     e["kind"] = "patrol"
