@@ -11,7 +11,8 @@ Each result: the best box over MODEL_YES means he is seen; where his feet
 are against the pen outline gives the place. The add-on publishes the
 entities, keeps a row per sighting (for the heatmap), counts cycles per hour
 (for the Results page), and keeps a picture of the last sighting."""
-import io, json, os, threading, time
+import io, json, math, os, threading, time
+from datetime import datetime, timezone
 
 import numpy as np
 
@@ -27,6 +28,9 @@ STALE_S = 60            # a camera with no result this long: its entities go to 
 # a camera changes nothing.
 LOCATION_TEXT = {"house": "House", "out": "Out of house", "outside": "Outside walls"}
 SNAP_EVERY_S = 30       # last-location picture: at most this often while he stays put
+WAKE_DIST_PCT = 16.0    # centroid shift (% of frame, ~0.6-0.7 body lengths) to ignore wiggles in place
+WAKE_SUSTAIN_S = 45.0   # must stay shifted at least this long (ignores 1-2 frame detector jitter)
+WAKE_MIN_HOUR = 5.5     # before 5:30 AM local, re-anchor overnight wiggles instead of waking
 
 
 def server_fresh_s():
@@ -186,6 +190,7 @@ class Manager:
         self.local = {}
         self.last_seen = db.kv_get("last_seen", None)
         self.location = db.kv_get("location", None)          # {"place": house|out|outside, "since": ts}
+        self.awake = db.kv_get("awake_state", None)          # {"date", "awake", "woke_at", "reason", "anchor", "moved_since"}
         self._thermal_valid = False
         self._thermal_pushed_at = 0.0
         self._thermal_pushed_xy = None
@@ -318,9 +323,9 @@ class Manager:
             if not rows or not any(f for _, f in rows):
                 return None                               # not running: unknown
             return any(f and st["seen"] and (place is None or st["place"] == place) for st, f in rows)
-        house, walls = any_seen("house"), any_seen("yard", "outside")
+        house, yard, walls = any_seen("house"), any_seen("yard"), any_seen("yard", "outside")
         self.mqtt.state("in_house", house)
-        self.mqtt.state("in_yard", any_seen("yard"))
+        self.mqtt.state("in_yard", yard)
         self.mqtt.state("outside_walls", walls)
         self.mqtt.state("thermal_seen", any_seen("thermal"))
         h_hit = next(((c_name, st) for c_name, st in self.cams.items()
@@ -333,6 +338,7 @@ class Manager:
         else:
             self.mqtt.state("house_box", "none")
             self.mqtt.attributes("house_box", {"valid": False})
+        self._update_awake(now, h_hit[1]["box_pct"] if h_hit else None, yard)
         t_hit = next(((c_name, st) for c_name, st in self.cams.items()
                       if rules.role(c_name) == "thermal" and st["ts"] and now - st["ts"] < STALE_S and st.get("box_pct")), None)
         if t_hit:
@@ -374,6 +380,69 @@ class Manager:
                                                "score": self.last_seen["score"], "detected_by": self.last_seen["source"]})
         srcs = sorted({st["device"] for st in self.cams.values() if st["ts"] and now - st["ts"] < STALE_S and st["device"]})
         self.mqtt.state("detector", "; ".join(srcs) if srcs else "not running")
+
+    def _update_awake(self, now, house_box, in_yard):
+        """Daily wake-up tracker: resets at local midnight; trips once per day on
+        sustained movement from his sleeping spot (after WAKE_MIN_HOUR) or yard exit."""
+        local_dt = datetime.fromtimestamp(now).astimezone()
+        today = local_dt.strftime("%Y-%m-%d")
+        hour = local_dt.hour + local_dt.minute / 60.0
+        save = False
+        log_msg = None
+        with self.lock:
+            st = self.awake
+            if not isinstance(st, dict) or st.get("date") != today:
+                st = {
+                    "date": today,
+                    "awake": False,
+                    "woke_at": None,
+                    "reason": None,
+                    "anchor": [house_box["cx_pct"], house_box["cy_pct"]] if house_box else None,
+                    "moved_since": None,
+                }
+                self.awake = st
+                save = True
+            if not st["awake"]:
+                if in_yard is True:
+                    st["awake"] = True
+                    st["woke_at"] = now
+                    st["reason"] = "yard"
+                    st["moved_since"] = None
+                    save = True
+                    log_msg = "awake: woke up (yard)"
+                elif house_box:
+                    cx, cy = float(house_box["cx_pct"]), float(house_box["cy_pct"])
+                    if not st.get("anchor"):
+                        st["anchor"] = [cx, cy]
+                        save = True
+                    else:
+                        ax, ay = float(st["anchor"][0]), float(st["anchor"][1])
+                        dist = math.hypot(cx - ax, cy - ay)
+                        if hour < WAKE_MIN_HOUR:
+                            st["moved_since"] = None
+                            if dist >= 2.0:
+                                st["anchor"] = [cx, cy]
+                                save = True
+                        elif dist >= WAKE_DIST_PCT:
+                            if st.get("moved_since") is None:
+                                st["moved_since"] = now
+                            elif now - float(st["moved_since"]) >= WAKE_SUSTAIN_S:
+                                st["awake"] = True
+                                st["woke_at"] = now
+                                st["reason"] = "moved"
+                                st["moved_since"] = None
+                                save = True
+                                log_msg = f"awake: woke up (moved {dist:.1f}% from anchor)"
+                        else:
+                            st["moved_since"] = None
+            snap = dict(st)
+        if save:
+            db.kv_set("awake_state", snap)
+        if log_msg:
+            self.log(log_msg)
+        self.mqtt.state("awake", bool(snap["awake"]))
+        woke_iso = datetime.fromtimestamp(snap["woke_at"], timezone.utc).isoformat() if snap.get("woke_at") else None
+        self.mqtt.attributes("awake", {"date": snap["date"], "woke_at": woke_iso, "reason": snap.get("reason")})
 
     def _push_thermal_spot(self, x_pct, y_pct, valid, now, box_pct=None):
         """Notify ESPHome's dynamic tracked spot or box (throttled keepalive while valid; immediate on transition)."""
