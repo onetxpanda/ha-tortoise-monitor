@@ -10,7 +10,7 @@ Frigate's API (never the cameras directly).
 
 Frames go to frames/<camera>/<YYYY-MM-DD>/ under the media folder, one row
 each in the database. Already-saved frames are skipped."""
-import json, os, threading, time, urllib.error, urllib.request
+import io, json, os, threading, time, urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 from . import config, db, ha, rules
@@ -152,6 +152,18 @@ _thermal_last: dict[str, float] = {}
 _thermal_skip_logged = 0.0
 
 
+def _is_flat_frame(data):
+    """True if JPEG is solid/nearly-flat (e.g. FFmpeg solid-grey H.264 error-concealment frame)."""
+    try:
+        from PIL import Image, ImageStat
+        with Image.open(io.BytesIO(data)) as im:
+            im.thumbnail((160, 120))
+            st = ImageStat.Stat(im.convert("RGB"))
+            return max(st.stddev) < 3.0
+    except Exception:
+        return True
+
+
 def collect_thermal_once(log=print):
     """Grab one live JPEG per due thermal camera from Frigate's go2rtc HTTP API,
     gated on thermal_active_entity == thermal_active_value when configured."""
@@ -186,14 +198,14 @@ def collect_thermal_once(log=print):
                         data = r.read()
                 except Exception:
                     data = ha.camera_snapshot(f"camera.{cam}", timeout=15) or b""
-                if len(data) >= 1500 and data.startswith(b"\xff\xd8"):
+                if len(data) >= 1500 and data.startswith(b"\xff\xd8") and not _is_flat_frame(data):
                     day = rules.local(ts).strftime("%Y-%m-%d")
                     rel = f"{cam}/{day}/{cam}-{int(ts)}.jpg"
                     store(rel, data, {"camera": cam, "ts": float(int(ts)), "source": "continuous"})
                     _thermal_last[cam] = ts
                 else:
                     _thermal_last[cam] = ts
-                    log(f"thermal collection {cam}: unusable frame ({len(data)} bytes)")
+                    log(f"thermal collection {cam}: unusable/flat frame ({len(data)} bytes)")
             except Exception as e:
                 _thermal_last[cam] = ts
                 log(f"thermal collection {cam}: {e}")
