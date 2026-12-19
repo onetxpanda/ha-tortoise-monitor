@@ -743,7 +743,7 @@ class Manager:
                 if path >= PATROL_PATH_PCT and span >= PATROL_SPAN_PCT:
                     last_p = self._last_activity_ts_locked(today, "Patrolling the yard")
                     if ts - last_p >= PATROL_COOLDOWN_S:
-                        self._record_activity_locked(today, "Patrolling the yard", "yard", ts)
+                        self._record_activity_locked(today, "Patrolling the yard", "patrol", ts)
                         log_msgs.append(f"activity: Patrolling the yard (path={path:.0f}%, span={span:.0f}%)")
 
             # 2. Going swimming (soaking pool zone dwell — manual pool_zone or auto-detected cyan pool)
@@ -773,6 +773,9 @@ class Manager:
             for e in st["events"]:
                 if e.get("text") == "Went for a walk":
                     e["text"] = "Went outside"
+                    migrated = True
+                if e.get("text") == "Patrolling the yard" and e.get("kind") != "patrol":
+                    e["kind"] = "patrol"
                     migrated = True
                 if "display" not in e:
                     e["display"] = True
