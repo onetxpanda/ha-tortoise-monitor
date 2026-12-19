@@ -709,7 +709,7 @@ class Manager:
         if was is not None:
             today = datetime.fromtimestamp(now).astimezone().strftime("%Y-%m-%d")
             if was == "house" and place in ("out", "outside"):
-                self._record_activity_locked(today, "Went for a walk", "yard", now)
+                self._record_activity_locked(today, "Went outside", "yard", now)
             elif was in ("out", "outside") and place == "house":
                 self._record_activity_locked(today, "Came back inside", "house", now)
 
