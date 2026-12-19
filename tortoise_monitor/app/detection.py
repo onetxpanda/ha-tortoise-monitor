@@ -740,24 +740,27 @@ class Manager:
                 if e.get("text") == "Went for a walk":
                     e["text"] = "Went outside"
                     migrated = True
+                if "display" not in e:
+                    e["display"] = True
+                    migrated = True
             return st, migrated
         events = []
         if isinstance(self.awake, dict) and self.awake.get("date") == today and self.awake.get("awake") and self.awake.get("woke_at"):
-            events.append({"text": "Woke up", "kind": "day", "ts": float(self.awake["woke_at"])})
+            events.append({"text": "Woke up", "kind": "day", "ts": float(self.awake["woke_at"]), "display": True})
         if isinstance(self.asleep, dict) and self.asleep.get("date") == today and self.asleep.get("asleep") and self.asleep.get("asleep_at"):
-            events.append({"text": "Went to bed", "kind": "night", "ts": float(self.asleep["asleep_at"])})
+            events.append({"text": "Went to bed", "kind": "night", "ts": float(self.asleep["asleep_at"]), "display": True})
         events.sort(key=lambda e: e["ts"])
         st = {"date": today, "events": events}
         self.activity = st
         return st, True
 
-    def _record_activity_locked(self, today, text, kind, ts):
+    def _record_activity_locked(self, today, text, kind, ts, display=True):
         """Called with self.lock held. Appends a real activity event with 5-min dedup."""
         st, _ = self._ensure_activity_today_locked(today)
         evs = st["events"]
         if evs and evs[-1]["text"] == text and abs(float(ts) - float(evs[-1]["ts"])) < ACTIVITY_COOLDOWN_S:
             return
-        evs.append({"text": text, "kind": kind, "ts": float(ts)})
+        evs.append({"text": text, "kind": kind, "ts": float(ts), "display": bool(display)})
         evs.sort(key=lambda e: e["ts"])
         if len(evs) > 24:
             del evs[:-24]
@@ -801,12 +804,18 @@ class Manager:
             status = "Out in the yard"
         else:
             status = "Hanging out inside"
-        self.mqtt.state("activity", events[-1]["text"] if events else status)
+        shown = [e for e in events if e.get("display", True)]
+        self.mqtt.state("activity", shown[-1]["text"] if shown else status)
         self.mqtt.attributes("activity", {
             "date": today,
             "status": status,
             "events": [
-                {"text": e["text"], "kind": e["kind"], "ts": datetime.fromtimestamp(float(e["ts"]), timezone.utc).isoformat()}
+                {
+                    "text": e["text"],
+                    "kind": e["kind"],
+                    "ts": datetime.fromtimestamp(float(e["ts"]), timezone.utc).isoformat(),
+                    "display": bool(e.get("display", True)),
+                }
                 for e in events
             ],
         })
