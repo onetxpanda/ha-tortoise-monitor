@@ -275,6 +275,7 @@ class Manager:
         self._yard_last_ts = 0.0
         self._pool_since = None
         self._pool_last_in = 0.0
+        self._pool_logged = False
         self._pool_auto = db.kv_get("pool_auto", None)       # {"cam", "ellipse": [cx,cy,rx,ry], "ts"}
         self._pool_scan_at = 0.0
         self._stats_scan_at = 0.0
@@ -717,6 +718,7 @@ class Manager:
             if y_hit is None:
                 if self._pool_since is not None and (now - self._pool_last_in) > POOL_MISS_GRACE_S:
                     self._pool_since = None
+                    self._pool_logged = False
                 return
             y_cam, y_st = y_hit
             ts = float(y_st["ts"])
@@ -724,7 +726,29 @@ class Manager:
             # Foot point in % of frame (bottom-center of box, matching rules.foot)
             fx, fy = float(bp["cx_pct"]), float(bp["y2_pct"])
 
-            # 1. Patrolling the yard (speed-filtered 10-min heatmap grid trail)
+            # 1. Going swimming (soaking pool zone dwell — manual pool_zone or auto-detected cyan pool)
+            pool = _parse_pool_zone((config.cameras().get(y_cam) or {}).get("pool_zone"))
+            if pool is None and isinstance(self._pool_auto, dict) and self._pool_auto.get("ellipse"):
+                pool = ("ellipse", self._pool_auto["ellipse"])
+            in_pool = bool(pool and _point_in_pool(fx, fy, pool))
+            if in_pool:
+                self._pool_last_in = now
+                if self._pool_since is None:
+                    self._pool_since = ts
+                    self._pool_logged = False
+                elif not self._pool_logged and (ts - self._pool_since) >= POOL_SUSTAIN_S:
+                    self._pool_logged = True
+                    if self._record_activity_locked(today, "Going swimming", "pool", self._pool_since):
+                        swims = [float(t) for t in (db.kv_get("swim_history", []) or []) if now - float(t) <= 14 * 86400]
+                        if not any(abs(float(self._pool_since) - t) < 600.0 for t in swims):
+                            swims.append(float(self._pool_since))
+                            db.kv_set("swim_history", swims)
+                        log_msgs.append(f"activity: Going swimming ({fx:.1f}%, {fy:.1f}%)")
+            elif self._pool_since is not None and (now - self._pool_last_in) > POOL_MISS_GRACE_S:
+                self._pool_since = None
+                self._pool_logged = False
+
+            # 2. Patrolling the yard (speed-filtered 10-min heatmap grid trail; skip while in pool)
             if ts > self._yard_last_ts:
                 self._yard_last_ts = ts
                 if not self._yard_trail:
@@ -737,7 +761,7 @@ class Manager:
             cutoff = ts - PATROL_WINDOW_S
             while self._yard_trail and self._yard_trail[0][0] < cutoff:
                 self._yard_trail.pop(0)
-            if len(self._yard_trail) >= PATROL_MIN_POINTS:
+            if not in_pool and len(self._yard_trail) >= PATROL_MIN_POINTS:
                 path = 0.0
                 px, py = self._yard_trail[0][1], self._yard_trail[0][2]
                 xs = [px]; ys = [py]
@@ -753,23 +777,6 @@ class Manager:
                 if path >= PATROL_PATH_PCT and span >= PATROL_SPAN_PCT and len(cells) >= PATROL_MIN_CELLS:
                     if self._record_activity_locked(today, "Patrolling the yard", "patrol", ts):
                         log_msgs.append(f"activity: Patrolling the yard (path={path:.0f}%, span={span:.0f}%, cells={len(cells)})")
-
-            # 2. Going swimming (soaking pool zone dwell — manual pool_zone or auto-detected cyan pool)
-            pool = _parse_pool_zone((config.cameras().get(y_cam) or {}).get("pool_zone"))
-            if pool is None and isinstance(self._pool_auto, dict) and self._pool_auto.get("ellipse"):
-                pool = ("ellipse", self._pool_auto["ellipse"])
-            if pool and _point_in_pool(fx, fy, pool):
-                self._pool_last_in = now
-                if self._pool_since is None:
-                    self._pool_since = ts
-                elif (ts - self._pool_since) >= POOL_SUSTAIN_S:
-                    if self._record_activity_locked(today, "Going swimming", "pool", self._pool_since):
-                        swims = [float(t) for t in (db.kv_get("swim_history", []) or []) if now - float(t) <= 14 * 86400]
-                        swims.append(float(self._pool_since))
-                        db.kv_set("swim_history", swims)
-                        log_msgs.append(f"activity: Going swimming ({fx:.1f}%, {fy:.1f}%)")
-            elif self._pool_since is not None and (now - self._pool_last_in) > POOL_MISS_GRACE_S:
-                self._pool_since = None
         for m in log_msgs:
             self.log(m)
 
@@ -779,7 +786,8 @@ class Manager:
         st = self.activity
         if isinstance(st, dict) and st.get("date") == today and isinstance(st.get("events"), list):
             migrated = False
-            for e in st["events"]:
+            cleaned = []
+            for e in sorted(st["events"], key=lambda x: float(x.get("ts", 0))):
                 if e.get("text") == "Went for a walk":
                     e["text"] = "Went outside"
                     migrated = True
@@ -789,6 +797,20 @@ class Manager:
                 if "display" not in e:
                     e["display"] = True
                     migrated = True
+                # Collapse any consecutive duplicate events of the same visibility
+                disp = bool(e.get("display", True))
+                prev_same = next((p for p in reversed(cleaned) if bool(p.get("display", True)) == disp), None)
+                if prev_same and prev_same.get("text") == e.get("text"):
+                    migrated = True
+                    continue
+                cleaned.append(e)
+            if isinstance(self.awake, dict) and self.awake.get("date") == today and self.awake.get("awake") and self.awake.get("woke_at"):
+                if not any(e.get("text") == "Woke up" for e in cleaned):
+                    cleaned.insert(0, {"text": "Woke up", "kind": "day", "ts": float(self.awake["woke_at"]), "display": True})
+                    cleaned.sort(key=lambda x: float(x.get("ts", 0)))
+                    migrated = True
+            if migrated:
+                st["events"] = cleaned
             return st, migrated
         events = []
         if isinstance(self.awake, dict) and self.awake.get("date") == today and self.awake.get("awake") and self.awake.get("woke_at"):
@@ -802,15 +824,24 @@ class Manager:
 
     def _record_activity_locked(self, today, text, kind, ts, display=True):
         """Called with self.lock held. Appends a real activity event; never duplicates
-        the immediately preceding event of the same visibility (no 'Patrolling' -> 'Patrolling')."""
+        an existing timestamp or an adjacent event of the same visibility."""
         st, _ = self._ensure_activity_today_locked(today)
         evs = st["events"]
         disp = bool(display)
-        last_same = next((e for e in reversed(evs) if bool(e.get("display", True)) == disp), None)
-        if last_same and last_same.get("text") == text:
+        ts_f = float(ts)
+        # Reject exact/near-identical duplicate already in the log (even if sorted earlier)
+        if any(e.get("text") == text and abs(float(e.get("ts", 0)) - ts_f) < 60.0 for e in evs):
             return False
-        evs.append({"text": text, "kind": kind, "ts": float(ts), "display": disp})
-        evs.sort(key=lambda e: e["ts"])
+        same_vis = [e for e in evs if bool(e.get("display", True)) == disp]
+        # Check chronological neighbor before and after ts_f
+        before = [e for e in same_vis if float(e.get("ts", 0)) <= ts_f]
+        after = [e for e in same_vis if float(e.get("ts", 0)) > ts_f]
+        if before and before[-1].get("text") == text:
+            return False
+        if after and after[0].get("text") == text:
+            return False
+        evs.append({"text": text, "kind": kind, "ts": ts_f, "display": disp})
+        evs.sort(key=lambda e: float(e.get("ts", 0)))
         if len(evs) > 24:
             del evs[:-24]
         db.kv_set("activity_log", st)

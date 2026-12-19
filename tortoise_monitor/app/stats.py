@@ -189,9 +189,13 @@ def build_slides(now=None):
             "body": f"Pickle's busiest hour exploring the yard today was {_fmt_hour(peak_h)}!",
         })
 
-    # 4. Soaking Pool (hidden when 0)
-    swims = db.kv_get("swim_history", []) or []
-    swims_7d = sum(1 for t in swims if now - float(t) <= 7 * 86400)
+    # 4. Soaking Pool (hidden when 0; dedup swims within 10 min)
+    swims = sorted(float(t) for t in (db.kv_get("swim_history", []) or []) if now - float(t) <= 7 * 86400)
+    distinct_swims = []
+    for t in swims:
+        if not distinct_swims or (t - distinct_swims[-1]) >= 600.0:
+            distinct_swims.append(t)
+    swims_7d = len(distinct_swims)
     if swims_7d >= 1:
         word = "time" if swims_7d == 1 else "times"
         slides.append({
