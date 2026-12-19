@@ -800,6 +800,10 @@ class Manager:
                 if prev_same and prev_same.get("text") == e.get("text"):
                     migrated = True
                     continue
+                # Drop impossible patrol fired <60s after another event (from stale pre-event trail)
+                if e.get("text") == "Patrolling the yard" and prev_same and (float(e.get("ts", 0)) - float(prev_same.get("ts", 0))) < 60.0:
+                    migrated = True
+                    continue
                 cleaned.append(e)
             if isinstance(self.awake, dict) and self.awake.get("date") == today and self.awake.get("awake") and self.awake.get("woke_at"):
                 if not any(e.get("text") == "Woke up" for e in cleaned):
@@ -848,6 +852,10 @@ class Manager:
         evs.sort(key=lambda e: float(e.get("ts", 0)))
         if len(evs) > 24:
             del evs[:-24]
+        if disp:
+            # Start a fresh movement window after any recorded event so old pre-event
+            # points can't immediately re-trigger 'Patrolling the yard'.
+            self._yard_trail.clear()
         db.kv_set("activity_log", st)
         return True
 
