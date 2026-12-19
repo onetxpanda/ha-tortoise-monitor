@@ -81,7 +81,7 @@ def _parse_exclude_zones(raw):
 
 def _parse_pool_zone(raw):
     """Parse pool_zone config: [cx, cy, rx, ry] ellipse in % or [[x, y], ...] polygon in %."""
-    if not raw:
+    if not raw or (isinstance(raw, str) and raw.strip().lower() == "auto"):
         return None
     if isinstance(raw, str):
         try:
@@ -95,6 +95,36 @@ def _parse_pool_zone(raw):
     if len(raw) >= 3 and isinstance(raw[0], list):
         return ("poly", raw)
     return None
+
+
+def _detect_blue_pool(jpeg_bytes, poly):
+    """Locate the bright cyan/blue soaking pool inside the pen outline polygon.
+    Returns [cx, cy, rx, ry] in % of frame, or None if not clearly visible."""
+    if not jpeg_bytes or not poly:
+        return None
+    from PIL import Image, ImageDraw
+    im = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
+    im.thumbnail((480, 270))
+    w, h = im.size
+    pm = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(pm).polygon([(p[0] * w, p[1] * h) for p in poly], fill=255)
+    in_pen = np.asarray(pm) > 0
+    arr = np.asarray(im, dtype=np.int16)
+    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    cyan = in_pen & (b > 130) & (g > 100) & ((b - r) > 60) & ((g - r) > 35)
+    area_pct = float(cyan.mean()) * 100.0
+    if not (0.5 <= area_pct <= 12.0):
+        return None
+    ys, xs = np.where(cyan)
+    if len(xs) < 40:
+        return None
+    x1, x2 = np.percentile(xs, [1, 99])
+    y1, y2 = np.percentile(ys, [1, 99])
+    cx, cy = (x1 + x2) / 2.0 / w * 100.0, (y1 + y2) / 2.0 / h * 100.0
+    rx, ry = (x2 - x1) / 2.0 / w * 100.0, (y2 - y1) / 2.0 / h * 100.0
+    if not (3.0 <= rx <= 20.0 and 3.0 <= ry <= 25.0):
+        return None
+    return [round(cx, 2), round(cy, 2), round(rx, 2), round(ry, 2)]
 
 
 def _point_in_pool(x, y, pool):
@@ -244,6 +274,8 @@ class Manager:
         self._yard_last_ts = 0.0
         self._pool_since = None
         self._pool_last_in = 0.0
+        self._pool_auto = db.kv_get("pool_auto", None)       # {"cam", "ellipse": [cx,cy,rx,ry], "ts"}
+        self._pool_scan_at = 0.0
         self._thermal_valid = False
         self._thermal_pushed_at = 0.0
         self._thermal_pushed_xy = None
@@ -714,8 +746,10 @@ class Manager:
                         self._record_activity_locked(today, "Patrolling the yard", "yard", ts)
                         log_msgs.append(f"activity: Patrolling the yard (path={path:.0f}%, span={span:.0f}%)")
 
-            # 2. Going swimming (soaking pool zone dwell)
+            # 2. Going swimming (soaking pool zone dwell — manual pool_zone or auto-detected cyan pool)
             pool = _parse_pool_zone((config.cameras().get(y_cam) or {}).get("pool_zone"))
+            if pool is None and isinstance(self._pool_auto, dict) and self._pool_auto.get("ellipse"):
+                pool = ("ellipse", self._pool_auto["ellipse"])
             if pool and _point_in_pool(fx, fy, pool):
                 self._pool_last_in = now
                 if self._pool_since is None:
@@ -843,6 +877,33 @@ class Manager:
             self.set_location("house" if any(s["seen"] for s in st) else "out", " (outside the walls cleared by hand)")
         self.publish()
 
+    def _scan_pool(self):
+        """Periodically locate the bright cyan soaking pool inside the yard pen outline."""
+        import urllib.request
+        for cam, cfg in config.cameras().items():
+            if rules.role(cam) != "yard":
+                continue
+            if _parse_pool_zone(cfg.get("pool_zone")) is not None:
+                continue  # manual override configured
+            poly = rules.outline(cam)
+            if not poly:
+                continue
+            try:
+                url = config.options()["frigate_url"].rstrip("/") + f"/api/{cam}/latest.jpg"
+                with urllib.request.urlopen(url, timeout=8) as r:
+                    jpg = r.read()
+                ell = _detect_blue_pool(jpg, poly)
+                if ell:
+                    with self.lock:
+                        prev = (self._pool_auto or {}).get("ellipse")
+                        self._pool_auto = {"cam": cam, "ellipse": ell, "ts": time.time()}
+                        snap = dict(self._pool_auto)
+                    db.kv_set("pool_auto", snap)
+                    if not prev or any(abs(a - b) >= 1.5 for a, b in zip(prev, ell)):
+                        self.log(f"pool: auto-located {cam} at {ell}")
+            except Exception as e:
+                self.log(f"pool: scan {cam}: {e}")
+
     def _loop(self):
         """Every 2 s: hand each camera to the server or to this add-on."""
         while True:
@@ -854,6 +915,9 @@ class Manager:
 
     def tick(self):
         now = time.time()
+        if now - self._pool_scan_at >= 600.0:
+            self._pool_scan_at = now
+            threading.Thread(target=self._scan_pool, daemon=True).start()
         for cam in config.cameras():
             st = self.cam(cam)
             m = db.kv_get(f"model:{cam}")
