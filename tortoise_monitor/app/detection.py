@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 
 import numpy as np
 
-from . import config, db, ha, rules
+from . import config, db, ha, rules, stats
 from . import paths_worker  # noqa: F401  (puts the shared detector module on the path)
 import tmdetect as D
 
@@ -277,6 +277,7 @@ class Manager:
         self._pool_last_in = 0.0
         self._pool_auto = db.kv_get("pool_auto", None)       # {"cam", "ellipse": [cx,cy,rx,ry], "ts"}
         self._pool_scan_at = 0.0
+        self._stats_scan_at = 0.0
         self._thermal_valid = False
         self._thermal_pushed_at = 0.0
         self._thermal_pushed_xy = None
@@ -763,6 +764,9 @@ class Manager:
                     self._pool_since = ts
                 elif (ts - self._pool_since) >= POOL_SUSTAIN_S:
                     if self._record_activity_locked(today, "Going swimming", "pool", self._pool_since):
+                        swims = [float(t) for t in (db.kv_get("swim_history", []) or []) if now - float(t) <= 14 * 86400]
+                        swims.append(float(self._pool_since))
+                        db.kv_set("swim_history", swims)
                         log_msgs.append(f"activity: Going swimming ({fx:.1f}%, {fy:.1f}%)")
             elif self._pool_since is not None and (now - self._pool_last_in) > POOL_MISS_GRACE_S:
                 self._pool_since = None
@@ -889,6 +893,19 @@ class Manager:
             self.set_location("house" if any(s["seen"] for s in st) else "out", " (outside the walls cleared by hand)")
         self.publish()
 
+    def _refresh_stats(self):
+        try:
+            now = time.time()
+            slides = stats.build_slides(now)
+            self.mqtt.state("stats", f"{len(slides)} slides")
+            self.mqtt.attributes("stats", {
+                "updated_at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+                "slides": slides,
+            })
+            self.log(f"stats: published {len(slides)} slides")
+        except Exception as e:
+            self.log(f"stats: refresh failed: {e}")
+
     def _scan_pool(self):
         """Periodically locate the bright cyan soaking pool inside the yard pen outline."""
         import urllib.request
@@ -930,6 +947,9 @@ class Manager:
         if now - self._pool_scan_at >= 600.0:
             self._pool_scan_at = now
             threading.Thread(target=self._scan_pool, daemon=True).start()
+        if now - self._stats_scan_at >= 900.0:
+            self._stats_scan_at = now
+            threading.Thread(target=self._refresh_stats, daemon=True).start()
         for cam in config.cameras():
             st = self.cam(cam)
             m = db.kv_get(f"model:{cam}")

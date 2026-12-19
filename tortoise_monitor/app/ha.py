@@ -28,6 +28,38 @@ def entity_state(entity_id):
         return None
 
 
+def history_series(entity_ids, start_ts, timeout=60):
+    """Fetch minimal state history for entity_ids from start_ts to now.
+    Returns {entity_id: [(unix_ts, state_str), ...]}."""
+    if not TOKEN or not entity_ids:
+        return {}
+    since = datetime.fromtimestamp(start_ts, timezone.utc).isoformat()
+    q = urllib.parse.urlencode({
+        "filter_entity_id": ",".join(entity_ids),
+        "end_time": datetime.now(timezone.utc).isoformat(),
+        "minimal_response": "1",
+        "no_attributes": "1",
+    })
+    hist = _get(f"http://supervisor/core/api/history/period/{urllib.parse.quote(since)}?{q}", timeout=timeout)
+    out = {}
+    for rows in hist:
+        if not rows:
+            continue
+        eid = rows[0].get("entity_id")
+        if not eid:
+            continue
+        pts = []
+        for r in rows:
+            lc = r.get("last_changed") or r.get("last_updated")
+            if lc:
+                try:
+                    pts.append((datetime.fromisoformat(lc).timestamp(), r.get("state")))
+                except Exception:
+                    pass
+        out[eid] = pts
+    return out
+
+
 def camera_snapshot(entity_id, timeout=15):
     """Fetch raw JPEG bytes from Home Assistant's camera_proxy API, or None."""
     if not TOKEN or not entity_id:
