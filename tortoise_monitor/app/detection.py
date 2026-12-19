@@ -28,7 +28,7 @@ STALE_S = 60            # a camera with no result this long: its entities go to 
 # a camera changes nothing.
 LOCATION_TEXT = {"house": "House", "out": "Out of house", "outside": "Outside walls"}
 SNAP_EVERY_S = 30       # last-location picture: at most this often while he stays put
-WAKE_DIST_PCT = 16.0    # centroid shift (% of frame, ~0.6-0.7 body lengths) to ignore wiggles in place
+WAKE_DIST_PCT = 10.0    # centroid shift (% of frame) from sleeping anchor; overnight wiggles are <3%
 WAKE_SUSTAIN_S = 45.0   # must stay shifted at least this long (ignores 1-2 frame detector jitter)
 WAKE_MIN_HOUR = 5.5     # before 5:30 AM local, re-anchor overnight wiggles instead of waking
 SLEEP_MIN_HOUR = 14.5   # 2:30 PM local: earliest hour to confirm bedtime
