@@ -102,6 +102,11 @@ def run_once(log=print):
         for cam, cc in config.cameras().items():
             if cc.get("role") == "thermal":
                 continue
+            has_recs = False
+            try:
+                has_recs = bool(_get(f"/{cam}/recordings/summary"))
+            except Exception:
+                has_recs = False
             events = _get(f"/events?cameras={cam}&after={after}&limit=10000&include_thumbnails=0")
             for e in events:
                 if e.get("end_time") is None:
@@ -109,17 +114,18 @@ def run_once(log=print):
                 data = e.get("data") or {}
                 meta = {"source": "event", "event_id": e["id"], "frigate_label": e["label"], "frigate_score": data.get("top_score")}
                 t0, t1 = float(e["start_time"]), float(e["end_time"])
-                if t1 > now - WINDOW:
+                if has_recs and t1 > now - WINDOW:
                     n = min(EVENT_MAX_FRAMES, max(1, int((t1 - t0) // EVENT_STEP) + 1))
                     for ts in sorted({round(t0 + (t1 - t0) * i / max(1, n - 1), 1) for i in range(n)}):
                         jobs.append((cam, ts, meta))
                 if e.get("has_snapshot"):
                     snap = data.get("snapshot") or {}
                     snaps.append((cam, e["id"], {**meta, "source": "event_snapshot", "ts": snap.get("frame_time") or e["start_time"]}))
-            step = int(cc.get("collect_every_s", 60))
-            for ts in range((int(now) - WINDOW) // step * step + step, int(now) - SETTLE, step):
-                if rules.wanted(cam, "continuous", ts):
-                    jobs.append((cam, ts, {"source": "continuous"}))
+            if has_recs:
+                step = int(cc.get("collect_every_s", 60))
+                for ts in range((int(now) - WINDOW) // step * step + step, int(now) - SETTLE, step):
+                    if rules.wanted(cam, "continuous", ts):
+                        jobs.append((cam, ts, {"source": "continuous"}))
         with ThreadPoolExecutor(PARALLEL) as pool:
             for (cam, _, meta), res in zip(jobs, pool.map(lambda j: _fetch(j, have, missing), jobs)):
                 k = f"{cam} {meta['source']} {res}"; counts[k] = counts.get(k, 0) + 1
@@ -147,8 +153,8 @@ def run_once(log=print):
         _lock.release()
 
 
-_thermal_lock = threading.Lock()
-_thermal_last: dict[str, float] = {}
+_live_lock = threading.Lock()
+_live_last: dict[str, float] = {}
 _thermal_skip_logged = 0.0
 
 
@@ -164,50 +170,72 @@ def _is_flat_frame(data):
         return True
 
 
-def collect_thermal_once(log=print):
-    """Grab one live JPEG per due thermal camera from Frigate's go2rtc HTTP API,
-    gated on thermal_active_entity == thermal_active_value when configured."""
-    cams = {k: v for k, v in config.cameras().items() if v.get("role") == "thermal"}
+def collect_live_once(log=print):
+    """Grab one live JPEG per due camera (house, yard, thermal) from Frigate's go2rtc
+    HTTP API (falling back to Frigate latest.jpg / HA camera_proxy). Works without
+    Frigate disk recording enabled; thermal cameras stay gated on thermal_active_entity."""
+    cams = config.cameras()
     if not cams:
         return
-    if not _thermal_lock.acquire(blocking=False):
+    if not _live_lock.acquire(blocking=False):
         return
     global _thermal_skip_logged
     try:
         now = time.time()
-        due = [k for k, cc in cams.items() if now - _thermal_last.get(k, 0.0) >= int(cc.get("collect_every_s", 60))]
+        due = []
+        for k, cc in cams.items():
+            step = int(cc.get("collect_every_s", 60))
+            if cc.get("role") == "yard" and not (6 <= rules.local(now).hour < 19):
+                # Nighttime yard thinning: at most 1 frame every 5 min
+                step = max(step, 300)
+            if now - _live_last.get(k, 0.0) >= step:
+                due.append((k, cc))
         if not due:
             return
         o = config.options()
         gate_ent = (o.get("thermal_active_entity") or "").strip()
         gate_val = (o.get("thermal_active_value") or "").strip()
-        if gate_ent and gate_val:
-            cur = ha.entity_state(gate_ent)
-            if cur != gate_val:
-                if now - _thermal_skip_logged >= 3600:
-                    _thermal_skip_logged = now
-                    log(f"thermal collection: skipped ({gate_ent}={cur!r}, waiting for {gate_val!r})")
-                return
-        base = (o.get("go2rtc_url") or "http://ccab4aaf-frigate-fa:1984").rstrip("/")
-        for cam in due:
+        go2rtc = (o.get("go2rtc_url") or "http://ccab4aaf-frigate-fa:1984").rstrip("/")
+        frigate = (o.get("frigate_url") or "http://ccab4aaf-frigate-fa:5000").rstrip("/")
+        thermal_ok = None
+        for cam, cc in due:
+            is_thermal = (cc.get("role") == "thermal")
+            if is_thermal and gate_ent and gate_val:
+                if thermal_ok is None:
+                    cur = ha.entity_state(gate_ent)
+                    thermal_ok = (cur == gate_val)
+                    if not thermal_ok and now - _thermal_skip_logged >= 3600:
+                        _thermal_skip_logged = now
+                        log(f"thermal collection: skipped ({gate_ent}={cur!r}, waiting for {gate_val!r})")
+                if not thermal_ok:
+                    continue
             ts = time.time()
-            url = f"{base}/api/frame.jpeg?src={cam}"
+            min_bytes = 1500 if is_thermal else 10_000
+            data = b""
             try:
-                try:
-                    with urllib.request.urlopen(url, timeout=15) as r:
-                        data = r.read()
-                except Exception:
+                for url in (f"{go2rtc}/api/frame.jpeg?src={cam}", f"{frigate}/api/{cam}/latest.jpg"):
+                    try:
+                        with urllib.request.urlopen(url, timeout=15) as r:
+                            data = r.read()
+                        if len(data) >= min_bytes and data.startswith(b"\xff\xd8"):
+                            break
+                    except Exception:
+                        data = b""
+                if not (len(data) >= min_bytes and data.startswith(b"\xff\xd8")):
                     data = ha.camera_snapshot(f"camera.{cam}", timeout=15) or b""
-                if len(data) >= 1500 and data.startswith(b"\xff\xd8") and not _is_flat_frame(data):
+                if len(data) >= min_bytes and data.startswith(b"\xff\xd8") and not _is_flat_frame(data):
                     day = rules.local(ts).strftime("%Y-%m-%d")
                     rel = f"{cam}/{day}/{cam}-{int(ts)}.jpg"
                     store(rel, data, {"camera": cam, "ts": float(int(ts)), "source": "continuous"})
-                    _thermal_last[cam] = ts
+                    _live_last[cam] = ts
                 else:
-                    _thermal_last[cam] = ts
-                    log(f"thermal collection {cam}: unusable/flat frame ({len(data)} bytes)")
+                    _live_last[cam] = ts
+                    log(f"live collection {cam}: unusable/flat frame ({len(data)} bytes)")
             except Exception as e:
-                _thermal_last[cam] = ts
-                log(f"thermal collection {cam}: {e}")
+                _live_last[cam] = ts
+                log(f"live collection {cam}: {e}")
     finally:
-        _thermal_lock.release()
+        _live_lock.release()
+
+
+collect_thermal_once = collect_live_once

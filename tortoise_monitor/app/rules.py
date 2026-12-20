@@ -54,6 +54,9 @@ SNAP_NEAR = 120                             # for Frigate's event snapshots
 SAME_IOU, SAME_SECS = 0.8, 7200             # him in the same spot within 2 hours: not a new frame
 GRID = (4, 3)                               # parts of the picture, for "one per hour for each part"
 COV_GRID = (5, 4)                           # coverage grid (cols x rows) for diversity & stratified splits
+REVIEW_MAX_AGE_DAYS = 14                    # auto-queued review frames must be recent (manual flags always show)
+COV_TARGET_POS = 5                          # target human-reviewed positives per (5x4 cell x lighting) bucket
+COV_TARGET_NEG = 30                         # target human-reviewed negatives per (cam x lighting) bucket
 TEST_MIN, TEST_MAX = 0.20, 0.40             # legacy test-day bounds
 TEST_SHARE = 0.17                           # stratified per-frame test holdout (~17%)
 NIGHT_SUN = -6.0                            # sun below this many degrees: night
@@ -206,7 +209,7 @@ def build(c):
         q = ",".join("?" * len(cams_)); h = ts - ts % 3600
         return bool(cams_) and c.execute(f"SELECT 1 FROM cycles WHERE camera IN ({q}) AND hour=? AND n > 0 LIMIT 1", (*cams_, h)).fetchone() is not None
     frames = {}
-    all_files = list(owl.keys()) + [f for f, r in idx.items() if (r["camera"] in thermals or r["source"] == "result") and f not in owl]
+    all_files = list(owl.keys()) + [f for f, r in idx.items() if (f in pred or r["camera"] in thermals or r["source"] == "result") and f not in owl]
     for f in all_files:
         dets = owl.get(f, [])
         r = idx.get(f)
@@ -291,6 +294,7 @@ def check_label(x):
 
 
 def why(x):
+    reason = x.get("ask_reason") or (x["info"] if x["label"] == "ask" else "")
     return {
         "in_nobox": "The safety check saw him in his house, but there is no box on him here: drag one",
         "out_box": f"The safety check says he's out of his house, but something here looks like him ({max(x['s'], x['m'] or 0):.2f})",
@@ -301,7 +305,10 @@ def why(x):
         "thermal_review": "Thermal frame while Pickle may be in his house: drag a box on him (or mark Not him)",
         "thermal_out_box": f"House camera says he's out, but thermal detector saw something ({x['m'] or 0:.2f})",
         "result_feedback": "Flagged from Results: drag a box on him or mark Not him",
-    }.get(x["info"] if x["label"] == "ask" else "", "")
+        "uncertain_box": f"Detector wasn't sure ({x['m'] or 0:.2f}): confirm box or mark Not him",
+        "coverage_gap": f"Low training coverage in this spot/lighting ({x['m'] or 0:.2f}): confirm to strengthen this area",
+        "neg_gap": "Low empty-scene coverage for this lighting: confirm Not him (or drag a box if he's here)",
+    }.get(reason, "")
 
 
 # ---------------- review, counts, training sets ----------------
@@ -331,15 +338,94 @@ def hour_key(x):
     return local(x["ts"]).strftime("%Y-%m-%d %H")
 
 
-def asked(frames):
-    """Frames Review asks about: one per camera, hour and reason."""
-    keep = set(); seen = set()
-    for x in sorted(frames.values(), key=lambda x: x["ts"]):
-        if x["label"] != "ask":
+def _coverage_counts(frames, revs):
+    """Human-reviewed coverage counts: pos_counts[(cam, gx, gy, lb)] and neg_counts[(cam, lb)]."""
+    pos_counts = collections.Counter()
+    neg_counts = collections.Counter()
+    for f, rev in revs.items():
+        x = frames.get(f)
+        if not x:
             continue
-        k = (x["cam"], x["file"] if x["snap"] else hour_key(x), x["info"])
-        if k not in seen:
-            seen.add(k); keep.add(x["file"])
+        lab, box, _ = final(x, rev)
+        lb = light_bucket(x["ts"], x["cam"])
+        if lab == "pos" and box:
+            gx, gy = cov_cell(x, box)
+            pos_counts[(x["cam"], gx, gy, lb)] += 1
+        elif lab == "neg":
+            neg_counts[(x["cam"], lb)] += 1
+    return pos_counts, neg_counts
+
+
+def asked(frames, revs=None):
+    """Frames Review asks about: {file: reason}.
+    - Manual Result flags always show (no age cutoff, no dedup).
+    - Auto-queued frames come from the last REVIEW_MAX_AGE_DAYS (newest-first):
+      1. Existing disagreement/event triggers (outside, event_box, thermal_out_box, etc.)
+      2. Uncertain detector scores (MODEL_SHOW <= m < SURE)
+      3. Low-coverage positive spots (< COV_TARGET_POS in 5x4 cell x lighting)
+      4. Low-coverage negative lighting buckets (< COV_TARGET_NEG in cam x lighting)
+    - Deduplicated to at most 1 per (cam, day, bucket_key, reason), skipping buckets
+      already reviewed on that same day so consecutive-minute frames don't spam."""
+    revs = revs or {}
+    now = time.time()
+    cutoff = now - REVIEW_MAX_AGE_DAYS * 86400
+    pos_counts, neg_counts = _coverage_counts(frames, revs)
+
+    reviewed_day_buckets = set()
+    for f, rev in revs.items():
+        x = frames.get(f)
+        if not x or x["ts"] < cutoff:
+            continue
+        lb = light_bucket(x["ts"], x["cam"])
+        lab, rbox, _ = final(x, rev)
+        box = rbox if (lab == "pos" and rbox) else (x.get("mbox") or x.get("obox"))
+        bkey = ("pos", *cov_cell(x, box), lb) if box else ("neg", lb)
+        reviewed_day_buckets.add((x["cam"], day_of(x), bkey))
+
+    explicit_asks = {"outside", "in_nobox", "out_box", "in_yardbox", "event_box", "thermal_out_box", "snapshot"}
+    keep = {}
+    seen = set()
+    for x in sorted(frames.values(), key=lambda x: -x["ts"]):
+        f = x["file"]
+        if f in revs:
+            continue
+        if x.get("result"):
+            keep[f] = "result_feedback"
+            continue
+        if x["ts"] < cutoff:
+            continue
+
+        lb = light_bucket(x["ts"], x["cam"])
+        m = x["m"]
+        box = x.get("mbox") or x.get("obox")
+        reason = None
+        if x["label"] == "ask" and x["info"] in explicit_asks:
+            reason = x["info"]
+        elif m is not None:
+            if MODEL_SHOW <= m < SURE:
+                reason = "uncertain_box"
+            elif m >= MODEL_SHOW and x.get("mbox"):
+                gx, gy = cov_cell(x, x["mbox"])
+                if pos_counts[(x["cam"], gx, gy, lb)] < COV_TARGET_POS:
+                    reason = "coverage_gap"
+            elif m < MODEL_SHOW:
+                if x["label"] == "ask" and x["info"] == "thermal_review":
+                    reason = "thermal_review"
+                elif neg_counts[(x["cam"], lb)] < COV_TARGET_NEG:
+                    reason = "neg_gap"
+        elif x["label"] == "ask" and x["info"]:
+            reason = x["info"]
+
+        if not reason:
+            continue
+        bkey = ("pos", *cov_cell(x, box), lb) if box else ("neg", lb)
+        day = day_of(x)
+        if (x["cam"], day, bkey) in reviewed_day_buckets:
+            continue
+        dk = (x["cam"], day, bkey, reason)
+        if dk not in seen:
+            seen.add(dk)
+            keep[f] = reason
     return keep
 
 
@@ -428,25 +514,20 @@ def coverage_grid(frames, revs, cam, c=None):
 
 
 def queue(frames, revs, cam=None):
-    """Rarity-first review queue: prioritize flagged Results, then sparse (position x lighting) buckets,
-    then uncertain detector scores (0.25-0.65), then newest."""
-    keep = asked(frames)
-    pos_counts = collections.Counter()
-    neg_counts = collections.Counter()
-    for x in frames.values():
-        if cam and x["cam"] != cam:
-            continue
-        lab, box, _ = final(x, revs.get(x["file"]))
-        lb = light_bucket(x["ts"], x["cam"])
-        if lab == "pos" and box:
-            gx, gy = cov_cell(x, box)
-            pos_counts[(x["cam"], gx, gy, lb)] += 1
-        elif lab == "neg":
-            neg_counts[(x["cam"], lb)] += 1
-    items = [frames[f] for f in keep if (not cam or frames[f]["cam"] == cam) and f not in revs]
+    """Active-learning review queue (last 14 days, newest-first): prioritize flagged
+    Results, then uncertain detections / disagreements, then rarest (position x lighting)
+    coverage gaps, then newest."""
+    keep = asked(frames, revs)
+    pos_counts, neg_counts = _coverage_counts(frames, revs)
+    items = [{**frames[f], "ask_reason": reason}
+             for f, reason in keep.items()
+             if (not cam or frames[f]["cam"] == cam) and f not in revs]
+
+    urgent = {"uncertain_box", "thermal_out_box", "event_box", "out_box", "in_yardbox", "outside"}
 
     def priority(x):
         is_result = 0 if x.get("result") else 1
+        is_urgent = 0 if x.get("ask_reason") in urgent else 1
         lb = light_bucket(x["ts"], x["cam"])
         box = x.get("mbox") or x.get("obox")
         if box:
@@ -454,26 +535,26 @@ def queue(frames, revs, cam=None):
             rarity = pos_counts[(x["cam"], gx, gy, lb)]
         else:
             rarity = neg_counts[(x["cam"], lb)]
-        sc = x["m"] if x["m"] is not None else x["s"]
-        uncertain = 0 if 0.25 <= sc <= 0.65 else 1
-        return (is_result, rarity, uncertain, -x["ts"])
+        return (is_result, is_urgent, rarity, -x["ts"])
 
     items.sort(key=priority)
     return items
 
 
 def counts(frames, revs):
-    keep = asked(frames)
+    keep = asked(frames, revs)
     out = {cam: {"boxed": 0, "pos_you": 0, "neg_you": 0, "skipped": 0, "pos_check": 0, "neg_check": 0, "neg_event": 0,
                  "to_review": 0, "unused": 0} for cam in config.cameras()}
     for x in frames.values():
         k = out.setdefault(x["cam"], dict.fromkeys(next(iter(out.values())), 0)); k["boxed"] += 1
-        lab, _, src = final(x, revs.get(x["file"]))
-        if lab == "uncertain":
-            k["to_review" if x["file"] in keep else "unused"] += 1
-        elif lab == "skip":
+        f = x["file"]
+        if f not in revs and f in keep:
+            k["to_review"] += 1
+            continue
+        lab, _, src = final(x, revs.get(f))
+        if lab == "skip":
             k["skipped"] += 1
-        elif lab == "unused":
+        elif lab in ("unused", "uncertain"):
             k["unused"] += 1
         else:
             k[f"{lab}_{src}"] += 1
