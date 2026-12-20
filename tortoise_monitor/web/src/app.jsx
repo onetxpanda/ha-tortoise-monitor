@@ -310,13 +310,22 @@ function Review({ cam, first, cls }) {
     api('api/review?cam=' + enc(cam) + (first ? '&first=' + enc(first) : '') + (cls ? '&cls=' + enc(cls) : '')).then(show).catch(e => setErr(e.message));
   }, [cam, first, cls, show]);
 
+  const hasMultiPool = !isClsOnly && it && it.classes && it.classes.includes('pool');
+  const tortBox = it ? (drawn || (sel >= 0 && it.cands[sel] ? it.cands[sel][1] : null)) : null;
+
   async function send(path, body) {
     if (busyRef.current) return;
     busyRef.current = true; setBusy(true);
     try { show(await api(path, body)); } catch (e) { toast(e.message); } finally { busyRef.current = false; setBusy(false); }
   }
+  function saveMulti() {
+    if (!it) return;
+    const verdict = tortBox ? 'tortoise' : 'none';
+    send('api/review', { file: it.file, verdict, box: tortBox, cam, extra: { pool: poolBox } });
+  }
   function answer(verdict) {
     if (!it) return;
+    if (hasMultiPool && verdict !== 'skip') { saveMulti(); return; }
     let box = null;
     if (verdict === 'tortoise') {
       box = isClsOnly ? drawn : (drawn || (sel >= 0 ? it.cands[sel][1] : null));
@@ -324,22 +333,26 @@ function Review({ cam, first, cls }) {
     }
     const payload = { file: it.file, verdict, box, cam };
     if (isClsOnly) payload.cls = cls;
-    else if (it.classes && it.classes.includes('pool') && (poolBox || poolTouched)) payload.extra = { pool: poolBox };
     send('api/review', payload);
   }
   const undo = () => send('api/undo', isClsOnly ? { cam, cls } : { cam });
   function pick(i) {
     if (!it || !it.cands[i]) return;
-    setSel(i); setDrawn(null); setZoom(zoomBox(it.size, it.cands[i][1]));
+    setDrawCls('tortoise'); setSel(i); setDrawn(null); setZoom(zoomBox(it.size, it.cands[i][1]));
   }
   const keys = useRef(null);
-  keys.current = { answer, undo, pick };
+  keys.current = { answer, saveMulti, undo, pick, hasMultiPool };
   useEffect(() => {
     const h = e => {
       if (e.ctrlKey || e.metaKey || e.altKey || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
       const k = e.key.toLowerCase(), f = keys.current;
-      if (k === 'y') f.answer('tortoise'); else if (k === 'n') f.answer('none'); else if (k === 's') f.answer('skip'); else if (k === 'z') f.undo();
-      else if (/^[1-4]$/.test(k)) f.pick(+k - 1);
+      if (f.hasMultiPool) {
+        if (k === 'y') f.saveMulti(); else if (k === 's') f.answer('skip'); else if (k === 'z') f.undo();
+        else if (/^[1-4]$/.test(k)) f.pick(+k - 1);
+      } else {
+        if (k === 'y') f.answer('tortoise'); else if (k === 'n') f.answer('none'); else if (k === 's') f.answer('skip'); else if (k === 'z') f.undo();
+        else if (/^[1-4]$/.test(k)) f.pick(+k - 1);
+      }
     };
     document.addEventListener('keydown', h);
     return () => document.removeEventListener('keydown', h);
@@ -347,6 +360,10 @@ function Review({ cam, first, cls }) {
 
   // Drag on either picture to draw a box; a tap picks the smallest box under it, or zooms there (main frame)
   function tapAt(p, isFrame) {
+    if (hasMultiPool && drawCls === 'pool') {
+      if (isFrame) setZoom(zoomAt(it.size, p, null, zoom));
+      return;
+    }
     let best = -1, area = Infinity;
     it.cands.forEach((c, i) => {
       const b = c[1], a = (b[2] - b[0]) * (b[3] - b[1]);
@@ -394,7 +411,6 @@ function Review({ cam, first, cls }) {
 
   const k = countsOf(ov, revCounts), cams = cam ? [cam] : camsOf(ov), sum = f => cams.reduce((a, c) => a + (k[c] ? f(k[c]) : 0), 0);
   const isPoolMode = isClsOnly ? cls === 'pool' : (it && ov && ov.cams[it.cam]?.role === 'pool');
-  const hasMultiPool = !isClsOnly && it && it.classes && it.classes.includes('pool');
   return <>
     <h2>Review · {cam ? camName(ov, cam) : 'both cameras'}{isClsOnly ? ` · ${cls} labels` : ''}</h2>
     <p className="mut" style={{ margin: '0 0 4px' }}>
@@ -408,15 +424,21 @@ function Review({ cam, first, cls }) {
       : !it ? <div className="card"><p>{isClsOnly ? `All ${cls} labels are complete!` : 'Nothing left to review here. New frames come in every hour.'}</p><div className="row"><button disabled={busy} onClick={undo}>Undo the last answer</button>{isClsOnly && <button onClick={() => { location.hash = `#dataset/${enc(cam)}`; }}>Back to Training set</button>}</div></div>
       : <div>
         <p style={{ margin: '0 0 8px' }}><b>{it.camName}</b> · {it.when} · {it.why}{!isClsOnly && it.review && <> · <span className="pill acc">your earlier answer: {it.review.verdict}</span></>}</p>
-        {hasMultiPool && <div className="row" style={{ gap: 8, margin: '0 0 8px', alignItems: 'center', flexWrap: 'wrap' }}>
-          <span className="mut" style={{ fontSize: 13 }}>Drawing:</span>
-          <span className="seg" style={{ marginLeft: 0 }}>
-            <button className={drawCls === 'tortoise' ? 'on' : ''} onClick={() => setDrawCls('tortoise')}>Tortoise {(drawn || sel >= 0) ? '✓' : ''}</button>
-            <button className={drawCls === 'pool' ? 'on' : ''} onClick={() => setDrawCls('pool')}>Pool {poolBox ? '✓' : poolTouched ? '(none)' : ''}</button>
-          </span>
-          {poolBox
-            ? <button style={{ fontSize: 12, padding: '2px 8px' }} onClick={() => { setPoolBox(null); setPoolTouched(true); }}>Mark no pool</button>
-            : !poolTouched && <button style={{ fontSize: 12, padding: '2px 8px' }} onClick={() => { setPoolBox(null); setPoolTouched(true); }}>No pool in frame</button>}
+        {hasMultiPool && <div className="row" style={{ gap: 16, margin: '0 0 8px', alignItems: 'center', flexWrap: 'wrap' }}>
+          <div className="row" style={{ gap: 6, alignItems: 'center' }}>
+            <span style={{ fontSize: 13, fontWeight: 600, color: '#4ade80' }}>Tortoise</span>
+            <span className="seg" style={{ marginLeft: 0 }}>
+              <button className={drawCls === 'tortoise' ? 'on' : ''} onClick={() => setDrawCls('tortoise')}>{tortBox ? 'Boxed ✓' : 'Draw'}</button>
+              <button className={!tortBox ? 'no' : ''} onClick={() => { setDrawn(null); setSel(-1); }}>None</button>
+            </span>
+          </div>
+          <div className="row" style={{ gap: 6, alignItems: 'center' }}>
+            <span style={{ fontSize: 13, fontWeight: 600, color: '#00d4ff' }}>Pool</span>
+            <span className="seg" style={{ marginLeft: 0 }}>
+              <button className={drawCls === 'pool' ? 'on' : ''} onClick={() => setDrawCls('pool')}>{poolBox ? 'Boxed ✓' : 'Draw'}</button>
+              <button className={!poolBox ? 'no' : ''} onClick={() => { setPoolBox(null); setPoolTouched(true); }}>None</button>
+            </span>
+          </div>
         </div>}
         <div className="pics">
           <div className="pic" ref={frameRef} {...drawing(mapFrame, true)}>
@@ -440,20 +462,20 @@ function Review({ cam, first, cls }) {
               : <span className="mut" style={{ padding: 20 }}>Tap the picture to zoom</span>}
           </div>
         </div>
-        <div className="actions">
-          <button className="yes" disabled={busy || !(drawn || (!isClsOnly && sel >= 0))} onClick={() => answer('tortoise')}>
-            {hasMultiPool
-              ? (poolBox ? 'Save · Tortoise + Pool' : poolTouched ? 'Save · Tortoise (no pool)' : 'Save · Tortoise')
-              : (isPoolMode ? 'Pool here' : "That's him")} <kbd>Y</kbd>
-          </button>
-          <button className="no" disabled={busy} onClick={() => answer('none')}>
-            {hasMultiPool
-              ? (poolBox ? 'Save · No tortoise + Pool' : poolTouched ? 'Save · Neither' : 'Save · No tortoise')
-              : (isPoolMode ? 'No pool' : 'Not in this frame')} <kbd>N</kbd>
-          </button>
-          <button disabled={busy} onClick={() => answer('skip')}>Can't tell <kbd>S</kbd></button>
-          <button disabled={busy} onClick={undo}>Undo <kbd>Z</kbd></button>
-        </div>
+        {hasMultiPool ? (
+          <div className="actions" style={{ gridTemplateColumns: '2fr 1fr 1fr' }}>
+            <button className="yes" disabled={busy} onClick={saveMulti}>Save <kbd>Y</kbd></button>
+            <button disabled={busy} onClick={() => answer('skip')}>Skip <kbd>S</kbd></button>
+            <button disabled={busy} onClick={undo}>Undo <kbd>Z</kbd></button>
+          </div>
+        ) : (
+          <div className="actions">
+            <button className="yes" disabled={busy || !(drawn || (!isClsOnly && sel >= 0))} onClick={() => answer('tortoise')}>{isPoolMode ? 'Pool here' : "That's him"} <kbd>Y</kbd></button>
+            <button className="no" disabled={busy} onClick={() => answer('none')}>{isPoolMode ? 'No pool' : 'Not in this frame'} <kbd>N</kbd></button>
+            <button disabled={busy} onClick={() => answer('skip')}>Can't tell <kbd>S</kbd></button>
+            <button disabled={busy} onClick={undo}>Undo <kbd>Z</kbd></button>
+          </div>
+        )}
         <p className="mut" style={{ margin: 0 }}>{msg}</p>
       </div>}
   </>;
