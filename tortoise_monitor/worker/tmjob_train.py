@@ -22,7 +22,7 @@ sys.path.insert(0, HERE)
 import tmclient, tmdetect as D
 
 
-CONF = 0.5          # the detector's "found him", as live detection uses it
+CONF = 0.65         # the detector's "found him", matching rules.MODEL_YES
 HIT_IOU = 0.3       # a found box must overlap the labelled one this much
 
 

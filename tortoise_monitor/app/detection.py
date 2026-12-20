@@ -100,31 +100,54 @@ def _parse_pool_zone(raw):
 
 
 def _detect_blue_pool(jpeg_bytes, poly):
-    """Locate the bright cyan/blue soaking pool inside the pen outline polygon.
+    """Locate the bright cyan soaking pool inside the pen outline polygon.
+    Uses a tight bright-cyan mask (excluding muted slate-blue structures like the house)
+    and fits an ellipse to only the single largest connected component.
     Returns [cx, cy, rx, ry] in % of frame, or None if not clearly visible."""
     if not jpeg_bytes or not poly:
         return None
     from PIL import Image, ImageDraw
     im = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
-    im.thumbnail((480, 270))
+    im.thumbnail((240, 135))
     w, h = im.size
     pm = Image.new("L", (w, h), 0)
     ImageDraw.Draw(pm).polygon([(p[0] * w, p[1] * h) for p in poly], fill=255)
     in_pen = np.asarray(pm) > 0
     arr = np.asarray(im, dtype=np.int16)
     r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
-    cyan = in_pen & (b > 130) & (g > 100) & ((b - r) > 60) & ((g - r) > 35)
-    area_pct = float(cyan.mean()) * 100.0
+    # Bright cyan pool: high G and B, very low R (slate-blue house has G-R ~40-50, pool has G-R >150)
+    cyan = in_pen & (b > 150) & (g > 150) & ((b - r) > 95) & ((g - r) > 85)
+    ys_all, xs_all = np.where(cyan)
+    if len(xs_all) < 25:
+        return None
+    # Extract the single largest 4-connected blob so separate blue objects can never merge
+    visited = np.zeros((h, w), dtype=bool)
+    best_pts = []
+    for y0, x0 in zip(ys_all.tolist(), xs_all.tolist()):
+        if visited[y0, x0]:
+            continue
+        stack = [(y0, x0)]
+        visited[y0, x0] = True
+        comp = []
+        while stack:
+            cy_, cx_ = stack.pop()
+            comp.append((cy_, cx_))
+            for ny, nx in ((cy_ - 1, cx_), (cy_ + 1, cx_), (cy_, cx_ - 1), (cy_, cx_ + 1)):
+                if 0 <= ny < h and 0 <= nx < w and cyan[ny, nx] and not visited[ny, nx]:
+                    visited[ny, nx] = True
+                    stack.append((ny, nx))
+        if len(comp) > len(best_pts):
+            best_pts = comp
+    area_pct = len(best_pts) / float(w * h) * 100.0
     if not (0.5 <= area_pct <= 12.0):
         return None
-    ys, xs = np.where(cyan)
-    if len(xs) < 40:
-        return None
-    x1, x2 = np.percentile(xs, [1, 99])
-    y1, y2 = np.percentile(ys, [1, 99])
+    ys = np.array([p[0] for p in best_pts])
+    xs = np.array([p[1] for p in best_pts])
+    x1, x2 = np.percentile(xs, [2, 98])
+    y1, y2 = np.percentile(ys, [2, 98])
     cx, cy = (x1 + x2) / 2.0 / w * 100.0, (y1 + y2) / 2.0 / h * 100.0
     rx, ry = (x2 - x1) / 2.0 / w * 100.0, (y2 - y1) / 2.0 / h * 100.0
-    if not (3.0 <= rx <= 20.0 and 3.0 <= ry <= 25.0):
+    if not (3.0 <= rx <= 18.0 and 3.0 <= ry <= 20.0):
         return None
     return [round(cx, 2), round(cy, 2), round(rx, 2), round(ry, 2)]
 

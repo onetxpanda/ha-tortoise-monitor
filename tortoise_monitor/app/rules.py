@@ -830,32 +830,11 @@ def dataset(frames, revs, cam, c=None):
     for x, box, src, base in labelled:
         if x["file"] in test_files:
             continue
-        if run_in_use is not None and not base and len(labelled) >= 100:
-            t = teaches(x, box)
-            if t is None:
-                waiting += 1; continue
-            if not t:
-                known += 1; continue
         (pos if box else neg).append((x, box, src, base))
     n_pos_all, n_neg_all = len(pos), len(neg)
-    kept, negs = diverse(pos, neg)
-    # cap the new frames any one training day gives
-    by_day = {}
-    for t in kept:
-        by_day.setdefault(day_of(t[0]), []).append(t)
+    train_pos = pos
+    negs = [(x, None, src, base) for x, _, src, base in neg]
     capped = {}
-    sizes = sorted((len(v) for v in by_day.values()), reverse=True)
-    if len(sizes) >= 2 and len(kept) >= 100:
-        cap = max(sizes[1], sum(min(s, sizes[1]) for s in sizes) // 3)
-        for d, v in by_day.items():
-            if len(v) > cap:
-                old = [t for t in v if t[3]]
-                fresh = sorted((t for t in v if not t[3]), key=lambda t: t[0]["ts"])
-                room = max(0, cap - len(old))
-                step = len(fresh) / room if room else 0
-                by_day[d] = old + ([fresh[int(i * step)] for i in range(room)] if room else [])
-                capped[d] = [len(v), len(by_day[d])]
-    train_pos = [t for v in by_day.values() for t in v]
     items = [(x, b, "train") for x, b, _, _ in train_pos] + [(x, None, "train") for x, _, _, _ in negs] + \
             [(x, b, "test") for x, b, _, _ in tpos] + [(x, None, "test") for x, _, _, _ in tneg]
     nights = [night(x["ts"]) for x, *_ in tpos], [night(x["ts"]) for x, *_ in tneg]
@@ -881,7 +860,7 @@ def dataset(frames, revs, cam, c=None):
 
 def default_config(cam):
     imgsz = int(config.cameras().get(cam, {}).get("imgsz", 960))
-    cfg = {"model": "yolo11n.pt", "imgsz": imgsz, "epochs": 40, "batch": 16, "device": "cpu"}
+    cfg = {"model": "yolo11s.pt", "imgsz": imgsz, "epochs": 100, "batch": 16, "device": "cpu"}
     if role(cam) == "thermal":
         cfg["hsv_h"] = 0.0
     return cfg

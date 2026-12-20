@@ -23,7 +23,10 @@ ONLINE_S = 45
 LOST_S = 300
 LABEL_BATCH = 200
 TILES_BATCH = 50
-DEFAULT_SPE = {"cpu": {640: 0.12, 960: 0.27}, "gpu": {640: 0.004, 960: 0.007}}   # s per image per epoch until measured
+DEFAULT_SPE = {
+    "cpu": {320: 0.05, 640: 0.18, 960: 0.35, 1280: 0.60},
+    "gpu": {320: 0.003, 640: 0.006, 960: 0.010, 1280: 0.018},
+}   # s per image per epoch until measured
 _bundle = {"version": None}
 _lock = threading.Lock()
 
@@ -362,7 +365,7 @@ def run_action(F, rid, action, body):
                 payload["in_use"] = {"run": m["run"], "imgsz": int(m.get("imgsz") or json.loads(ur["config"] if ur else "{}").get("imgsz") or cfg["imgsz"]),
                                      "trained_on_test": k["test_in_use_trained"]}
             c.execute("UPDATE runs SET status='approved', decided=?, counts=?, config=?, items=? WHERE id=?",
-                      (now, json.dumps(k), json.dumps(cfg), json.dumps([x["file"] for x, _, _ in items]), rid))
+                      (now, json.dumps(k), json.dumps(cfg), json.dumps([x["file"] for x, _, s in items if s != "test"]), rid))
             c.execute("INSERT INTO jobs(kind, status, run, payload, created) VALUES ('train', 'queued', ?, ?, ?)", (rid, json.dumps(payload), now))
     elif action == "stop":
         if r["status"] in ("approved", "running"):
@@ -401,7 +404,7 @@ def estimate(c, r, cfg, counts):
         spe = DEFAULT_SPE[dev].get(cfg["imgsz"], DEFAULT_SPE[dev][960]); measured = False
         for p in c.execute("SELECT config, result FROM runs WHERE status='done' AND camera=? ORDER BY id DESC", (r["camera"],)):
             pc, pr = json.loads(p["config"]), json.loads(p["result"] or "{}")
-            if pc.get("imgsz") == cfg["imgsz"] and pc.get("device", "cpu") == dev and pr.get("secs_per_img_epoch"):
+            if pc.get("imgsz") == cfg["imgsz"] and pc.get("model") == cfg.get("model") and pc.get("device", "cpu") == dev and pr.get("secs_per_img_epoch"):
                 spe = pr["secs_per_img_epoch"]; measured = True; break
         out[dev] = {"secs": spe * (counts or {}).get("train", 0) * cfg["epochs"], "measured": measured}
     return out

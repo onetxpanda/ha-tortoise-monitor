@@ -675,7 +675,7 @@ function RunCard({ r, st, focus, logOpen, log, act, toggleLog, busy }) {
       </div>
       {detOpen && <div className="run-det">
         <div><b>Timeline:</b> proposed {at(r.created)}{r.started ? ` · started ${at(r.started)}` : ''}{r.finished ? ` · ended ${at(r.finished)}` : ''}</div>
-        <div><b>Model:</b> YOLO11n · {cfg.imgsz}px · {cfg.epochs}ep{res.conf != null ? ` · conf ${res.conf}` : ''}{r.server_name ? ` · ${r.server_name}` : ''}</div>
+        <div><b>Model:</b> {(cfg.model || 'yolo11n.pt').replace(/\.pt$/i, '').replace(/^yolo/i, 'YOLO')} · {cfg.imgsz}px · {cfg.epochs}ep{res.conf != null ? ` · conf ${res.conf}` : ''}{r.server_name ? ` · ${r.server_name}` : ''}</div>
         {k.pos !== undefined && <div><b>Frames:</b> {k.pos} Him ({k.pos_you} human) · {k.neg} Not him ({k.neg_you} human){k.train_days ? ` · ${k.train_days} days` : ''}</div>}
         {k.in_use_run != null && <div><b>Incremental vs #{k.in_use_run}:</b> kept {k.from_in_use} · +{k.new} new · {k.known} known{k.waiting ? ` · ${k.waiting} waiting` : ''}</div>}
         {k.test_days && k.test_days.length > 0 && <div><b>Test days:</b> {k.test_days.map(fmtDay).join(', ')} ({k.test} frames: {k.test_pos}+ / {(k.test || 0) - (k.test_pos || 0)}-)</div>}
