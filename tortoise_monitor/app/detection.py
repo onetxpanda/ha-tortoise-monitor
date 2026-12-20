@@ -49,6 +49,7 @@ PATROL_PATH_PCT = 150.0         # cumulative smooth travel >= 150% of frame in 1
 PATROL_SPAN_PCT = 35.0          # spatial span >= 35% of frame (not pacing in one spot)
 POOL_SUSTAIN_S = 15.0           # must stay in soaking pool >= 15s (ignores rim walk-bys)
 POOL_MISS_GRACE_S = 15.0        # tolerate brief missed detection while in pool
+LOC_SUSTAIN_S = 20.0            # house <-> out must hold >= 20s (ignores IR switches / 1-frame misses)
 
 
 def server_fresh_s():
@@ -268,6 +269,7 @@ class Manager:
         self.local = {}
         self.last_seen = db.kv_get("last_seen", None)
         self.location = db.kv_get("location", None)          # {"place": house|out|outside, "since": ts}
+        self._loc_pending = None                             # (place, since_ts) awaiting LOC_SUSTAIN_S
         self.awake = db.kv_get("awake_state", None)          # {"date", "awake", "woke_at", "reason", "anchor", "moved_since"}
         self.asleep = db.kv_get("asleep_state", None)        # {"date", "asleep", "asleep_at", "reason", "anchor", "still_since", "last_box_ts", "moved_since"}
         self.activity = db.kv_get("activity_log", None)      # {"date", "events": [{"text", "kind", "ts"}]}
@@ -442,6 +444,26 @@ class Manager:
             self.mqtt.attributes("yard_box", {"valid": False})
         obs_role, obs_box = (("house", h_hit[1]["box_pct"]) if h_hit else
                              ("yard", y_hit[1]["box_pct"]) if y_hit else (None, None))
+        with self.lock:
+            cur = self.location["place"] if self.location else None
+            new = "house" if house else "outside" if walls else "out" if house is False and cur != "outside" else cur
+            if new != cur:
+                if cur is None or new == "outside":
+                    self._loc_pending = None
+                    self.set_location(new, "")
+                else:
+                    if not self._loc_pending or self._loc_pending[0] != new:
+                        self._loc_pending = (new, now)
+                    elif (now - self._loc_pending[1]) >= LOC_SUSTAIN_S:
+                        since = self._loc_pending[1]
+                        self._loc_pending = None
+                        self.set_location(new, "", ts=since)
+            else:
+                self._loc_pending = None
+        if self.location:
+            self.mqtt.state("location", LOCATION_TEXT[self.location["place"]])
+            from datetime import datetime, timezone
+            self.mqtt.attributes("location", {"since": datetime.fromtimestamp(self.location["since"], timezone.utc).isoformat()})
         self._update_awake(now, obs_role, obs_box)
         self._update_asleep(now, obs_role, obs_box)
         self._update_yard_activities(now, y_hit)
@@ -469,15 +491,6 @@ class Manager:
             self.mqtt.state("thermal_position", "none")
             self.mqtt.attributes("thermal_position", {"valid": False})
             self._push_thermal_spot(0.0, 0.0, False, now, box_pct=None)
-        with self.lock:
-            cur = self.location["place"] if self.location else None
-            new = "house" if house else "outside" if walls else "out" if house is False and cur != "outside" else cur
-            if new != cur:
-                self.set_location(new, "")
-        if self.location:
-            self.mqtt.state("location", LOCATION_TEXT[self.location["place"]])
-            from datetime import datetime, timezone
-            self.mqtt.attributes("location", {"since": datetime.fromtimestamp(self.location["since"], timezone.utc).isoformat()})
         self._publish_activity(now)
         if self.last_seen:
             from datetime import datetime, timezone
@@ -532,13 +545,16 @@ class Manager:
                         st["anchor"] = [cx, cy]
                         save = True
                 elif st.get("anchor_role") != obs_role:
-                    st["awake"] = True
-                    st["woke_at"] = now
-                    st["reason"] = f"moved_{obs_role}"
-                    st["moved_since"] = None
-                    save = True
-                    log_msg = f"awake: woke up (switched to {obs_role})"
-                    self._record_activity_locked(today, "Woke up", "day", now)
+                    if st.get("moved_since") is None:
+                        st["moved_since"] = now
+                    elif now - float(st["moved_since"]) >= WAKE_SUSTAIN_S:
+                        st["awake"] = True
+                        st["woke_at"] = float(st["moved_since"])
+                        st["reason"] = f"moved_{obs_role}"
+                        st["moved_since"] = None
+                        save = True
+                        log_msg = f"awake: woke up (switched to {obs_role})"
+                        self._record_activity_locked(today, "Woke up", "day", st["woke_at"])
                 else:
                     ax, ay = float(st["anchor"][0]), float(st["anchor"][1])
                     dist = math.hypot(cx - ax, cy - ay)
@@ -596,42 +612,30 @@ class Manager:
                 still_radius = max(2.0, 0.15 * body)
                 nap_wake_dist = max(3.0, 0.25 * body)
                 if st["asleep"]:
-                    if st.get("anchor_role") and st.get("anchor_role") != obs_role:
-                        st["asleep"] = False
-                        st["asleep_at"] = None
-                        st["reason"] = None
+                    switched = bool(st.get("anchor_role") and st.get("anchor_role") != obs_role)
+                    if not switched and st.get("anchor") is None:
                         st["anchor_role"] = obs_role
                         st["anchor"] = [cx, cy]
-                        st["still_since"] = now
-                        st["last_box_ts"] = now
-                        st["moved_since"] = None
-                        save = True
-                        log_msg = f"asleep: woke back up (switched to {obs_role})"
-                        self._convert_bedtime_to_nap_locked(today)
-                    else:
-                        if st.get("anchor") is None:
+                    dist = 0.0 if switched else math.hypot(cx - float(st["anchor"][0]), cy - float(st["anchor"][1]))
+                    if switched or dist > nap_wake_dist:
+                        if st.get("moved_since") is None:
+                            st["moved_since"] = now
+                        elif now - float(st["moved_since"]) >= SLEEP_WAKE_SUSTAIN_S:
+                            st["asleep"] = False
+                            st["asleep_at"] = None
+                            st["reason"] = None
                             st["anchor_role"] = obs_role
                             st["anchor"] = [cx, cy]
-                        ax, ay = float(st["anchor"][0]), float(st["anchor"][1])
-                        dist = math.hypot(cx - ax, cy - ay)
-                        if dist > nap_wake_dist:
-                            if st.get("moved_since") is None:
-                                st["moved_since"] = now
-                            elif now - float(st["moved_since"]) >= SLEEP_WAKE_SUSTAIN_S:
-                                st["asleep"] = False
-                                st["asleep_at"] = None
-                                st["reason"] = None
-                                st["anchor_role"] = obs_role
-                                st["anchor"] = [cx, cy]
-                                st["still_since"] = now
-                                st["last_box_ts"] = now
-                                st["moved_since"] = None
-                                save = True
-                                log_msg = f"asleep: woke back up ({obs_role}, moved {dist:.1f}% > {nap_wake_dist:.1f}%)"
-                                self._convert_bedtime_to_nap_locked(today)
-                        else:
-                            st["moved_since"] = None
+                            st["still_since"] = now
                             st["last_box_ts"] = now
+                            st["moved_since"] = None
+                            save = True
+                            log_msg = (f"asleep: woke back up (switched to {obs_role})" if switched
+                                       else f"asleep: woke back up ({obs_role}, moved {dist:.1f}% > {nap_wake_dist:.1f}%)")
+                            self._convert_bedtime_to_nap_locked(today)
+                    else:
+                        st["moved_since"] = None
+                        st["last_box_ts"] = now
                 else:
                     can_track = (hour >= SLEEP_MIN_HOUR) or (awake_today and hour >= SLEEP_TRACK_HOUR)
                     if can_track:
@@ -954,10 +958,10 @@ class Manager:
             ],
         })
 
-    def set_location(self, place, why):
+    def set_location(self, place, why, ts=None):
         """Called with self.lock held."""
         was = self.location["place"] if self.location else None
-        now = time.time()
+        now = float(ts) if ts is not None else time.time()
         self.location = {"place": place, "since": now}
         db.kv_set("location", self.location)
         self.log(f"location: {LOCATION_TEXT.get(was, 'none')} -> {LOCATION_TEXT[place]}{why}")
