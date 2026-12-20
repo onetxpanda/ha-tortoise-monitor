@@ -98,13 +98,15 @@ class Site:
     def review_state(self, cam, first=None):
         F = self.F; F.refresh()
         c = db.connect(); revs = rules.reviews(c)
-        q = rules.queue(F.frames, revs, cam or None)
+        cov = rules._coverage_counts(F.frames, revs)
+        keep = rules.asked(F.frames, revs, cov=cov)
+        q = rules.queue(F.frames, revs, cam or None, keep=keep, cov=cov)
         item = F.frames.get(first) if first else (q[0] if q else None)
         after = None
         if item is not None:
             rest = [x for x in q if x["file"] != item["file"]]
             after = rest[0]["file"] if rest else None
-        return {"counts": rules.counts(F.frames, revs), "remaining": len(q), "item": item_json(item, revs) if item else None, "after": after}
+        return {"counts": rules.counts(F.frames, revs, keep=keep), "remaining": len(q), "item": item_json(item, revs) if item else None, "after": after}
 
     def outline_state(self, cam):
         if not rules.outlined(cam):

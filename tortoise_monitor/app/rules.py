@@ -128,25 +128,42 @@ PLACE_TEXT = {"house": "in his house", "pen": "inside the pen walls", "outside":
 # ---------------- frames, with their boxes and their safety check ----------------
 class Frames:
     """Everything known about each frame with first-pass boxes. Reloaded when
-    the tables change, checked at most every 30 s."""
+    the tables change, checked at most every 30 s (in the background once warm
+    so UI clicks never stall on a cache rebuild)."""
 
     def __init__(self):
         self.lock = threading.Lock(); self.sig = None; self.checked = 0
+        self._refreshing = False
         self.frames = {}; self.index = {}
 
     def refresh(self, force=False):
-        with self.lock:
-            if not force and time.time() - self.checked < 30:
+        now = time.time()
+        if not force and self.sig is not None:
+            if now - self.checked < 30:
                 return
-            self.checked = time.time()
-            c = db.connect()
-            sig = tuple(tuple(r) for r in c.execute(
-                "SELECT (SELECT COUNT(*) FROM frames WHERE deleted IS NULL), (SELECT MAX(added) FROM frames),"
-                " (SELECT COUNT(*) FROM owl), (SELECT MAX(at) FROM owl), (SELECT COUNT(*) FROM preds), (SELECT MAX(at) FROM preds),"
-                " (SELECT COUNT(*) FROM checks), (SELECT group_concat(value) FROM kv WHERE key LIKE 'model:%')"))
-            if sig != self.sig:
-                self.frames, self.index = build(c)
-                self.sig = sig
+            if not self._refreshing:
+                self._refreshing = True
+                threading.Thread(target=self._run_refresh, daemon=True).start()
+            return
+        self._run_refresh(force=force)
+
+    def _run_refresh(self, force=False):
+        try:
+            with self.lock:
+                if not force and self.sig is not None and time.time() - self.checked < 30:
+                    return
+                self.checked = time.time()
+                c = db.connect()
+                sig = tuple(tuple(r) for r in c.execute(
+                    "SELECT (SELECT COUNT(*) FROM frames WHERE deleted IS NULL), (SELECT MAX(added) FROM frames),"
+                    " (SELECT COUNT(*) FROM owl), (SELECT MAX(at) FROM owl), (SELECT COUNT(*) FROM preds), (SELECT MAX(at) FROM preds),"
+                    " (SELECT COUNT(*) FROM checks), (SELECT group_concat(value) FROM kv WHERE key LIKE 'model:%')"))
+                if sig != self.sig:
+                    frames, index = build(c)
+                    self.frames, self.index = frames, index
+                    self.sig = sig
+        finally:
+            self._refreshing = False
 
 
 def load_checks(c):
@@ -203,14 +220,18 @@ def build(c):
     thermals = {k for k in cams if cams[k].get("role") == "thermal"}
     pools = {k for k in cams if cams[k].get("role") == "pool"}
 
-    def seen(cams_, ts):
-        q = ",".join("?" * len(cams_))
-        return bool(cams_) and c.execute(f"SELECT 1 FROM detections WHERE camera IN ({q}) AND ts BETWEEN ? AND ? LIMIT 1",
-                                         (*cams_, ts - EVENT_NEAR, ts + EVENT_NEAR)).fetchone() is not None
+    house_det = [r[0] for r in c.execute(f"SELECT ts FROM detections WHERE camera IN ({','.join('?' * len(houses))}) ORDER BY ts", houses)] if houses else []
+    yard_det = [r[0] for r in c.execute(f"SELECT ts FROM detections WHERE camera IN ({','.join('?' * len(yards))}) ORDER BY ts", yards)] if yards else []
+    house_hrs = {r[0] for r in c.execute(f"SELECT DISTINCT hour FROM cycles WHERE camera IN ({','.join('?' * len(houses))}) AND n > 0", houses)} if houses else set()
 
-    def answered(cams_, ts):
-        q = ",".join("?" * len(cams_)); h = ts - ts % 3600
-        return bool(cams_) and c.execute(f"SELECT 1 FROM cycles WHERE camera IN ({q}) AND hour=? AND n > 0 LIMIT 1", (*cams_, h)).fetchone() is not None
+    def seen(seq, ts):
+        if not seq:
+            return False
+        i = bisect.bisect_left(seq, ts)
+        return (i < len(seq) and seq[i] - ts <= EVENT_NEAR) or (i > 0 and ts - seq[i - 1] <= EVENT_NEAR)
+
+    def answered_house(ts):
+        return (ts - ts % 3600) in house_hrs
     frames = {}
     all_files = list(owl.keys()) + [f for f, r in idx.items() if (f in pred or r["camera"] in thermals or r["camera"] in pools or r["source"] == "result") and f not in owl]
     for f in all_files:
@@ -241,10 +262,10 @@ def build(c):
              "cands": cands[:4], "s": s, "obox": obox, "m": m, "mbox": mbox, "check": check,
              "event": r["event_id"] if r["source"] in ("event", "event_snapshot") else None, "flabel": r["frigate_label"]}
         if r["camera"] in thermals:
-            x["house_seen"] = (True if seen(houses, r["ts"]) else False if answered(houses, r["ts"]) else None)
+            x["house_seen"] = (True if seen(house_det, r["ts"]) else False if answered_house(r["ts"]) else None)
         elif x["event"] and not (role(r["camera"]) == "house" and r["frigate_label"] == "cat"):
-            x["where"] = ("house" if seen(houses, r["ts"]) else "yard" if seen(yards, r["ts"])
-                          else "away" if answered(houses, r["ts"]) else None)
+            x["where"] = ("house" if seen(house_det, r["ts"]) else "yard" if seen(yard_det, r["ts"])
+                          else "away" if answered_house(r["ts"]) else None)
         x["label"], x["info"] = check_label(x)
         frames[f] = x
     return frames, idx
@@ -369,7 +390,7 @@ def _coverage_counts(frames, revs):
     return pos_counts, neg_counts
 
 
-def asked(frames, revs=None):
+def asked(frames, revs=None, cov=None):
     """Frames Review asks about: {file: reason}.
     - Manual Result flags always show (no age cutoff, no dedup).
     - Auto-queued frames come from the last REVIEW_MAX_AGE_DAYS (newest-first):
@@ -382,7 +403,7 @@ def asked(frames, revs=None):
     revs = revs or {}
     now = time.time()
     cutoff = now - REVIEW_MAX_AGE_DAYS * 86400
-    pos_counts, neg_counts = _coverage_counts(frames, revs)
+    pos_counts, neg_counts = cov if cov is not None else _coverage_counts(frames, revs)
 
     reviewed_day_buckets = set()
     for f, rev in revs.items():
@@ -396,18 +417,20 @@ def asked(frames, revs=None):
         reviewed_day_buckets.add((x["cam"], day_of(x), bkey))
 
     explicit_asks = {"outside", "in_nobox", "out_box", "in_yardbox", "event_box", "thermal_out_box"}
+    pool_cams = {k for k, v in config.cameras().items() if v.get("role") == "pool"}
+    cands = [x for x in frames.values()
+             if x["file"] not in revs and not x["snap"]
+             and (x.get("result") or x["ts"] >= cutoff or (x["cam"] in pool_cams and x["m"] is None))]
+    cands.sort(key=lambda x: -x["ts"])
+
     keep = {}
     seen = set()
-    for x in sorted(frames.values(), key=lambda x: -x["ts"]):
+    for x in cands:
         f = x["file"]
-        if f in revs or x["snap"]:
-            continue
         if x.get("result"):
             keep[f] = "result_feedback"
             continue
-        is_pool_bootstrap = (role(x["cam"]) == "pool" and x["m"] is None)
-        if not is_pool_bootstrap and x["ts"] < cutoff:
-            continue
+        is_pool_bootstrap = (x["cam"] in pool_cams and x["m"] is None)
 
         lb = light_bucket(x["ts"], x["cam"])
         m = x["m"]
@@ -552,12 +575,15 @@ def coverage_grid(frames, revs, cam, c=None):
     }
 
 
-def queue(frames, revs, cam=None):
+def queue(frames, revs, cam=None, keep=None, cov=None):
     """Active-learning review queue (last 14 days, newest-first): prioritize flagged
     Results, then uncertain detections / disagreements, then rarest (position x lighting)
     coverage gaps, then newest."""
-    keep = asked(frames, revs)
-    pos_counts, neg_counts = _coverage_counts(frames, revs)
+    if cov is None:
+        cov = _coverage_counts(frames, revs)
+    if keep is None:
+        keep = asked(frames, revs, cov=cov)
+    pos_counts, neg_counts = cov
     items = [{**frames[f], "ask_reason": reason}
              for f, reason in keep.items()
              if (not cam or frames[f]["cam"] == cam) and f not in revs]
@@ -579,8 +605,9 @@ def queue(frames, revs, cam=None):
     return items
 
 
-def counts(frames, revs):
-    keep = asked(frames, revs)
+def counts(frames, revs, keep=None):
+    if keep is None:
+        keep = asked(frames, revs)
     out = {cam: {"boxed": 0, "pos_you": 0, "neg_you": 0, "skipped": 0, "pos_check": 0, "neg_check": 0, "neg_event": 0,
                  "to_review": 0, "unused": 0} for cam in config.cameras()}
     for x in frames.values():
