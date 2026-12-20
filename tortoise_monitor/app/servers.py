@@ -143,7 +143,7 @@ def detect_assignment(srv_id, c, base):
     for cam, cc in config.cameras().items():
         mdl = db.kv_get(f"model:{cam}", None, c)
         if mdl and os.path.exists(model_files(mdl["run"])["xml"]):
-            cams.append({"name": cam, "url": f"{base}/{cam}", "run": mdl["run"], "imgsz": int(cc.get("imgsz", 960)),
+            cams.append({"name": cam, "url": f"{base}/{cam}", "run": mdl["run"], "imgsz": int(mdl.get("imgsz") or cc.get("imgsz", 960)),
                          "frame_size": list(frame_size(cam)), "has_pt": os.path.exists(model_files(mdl["run"])["pt"])})
     return {"enabled": True, "device": m["settings"].get("detect", "cpu"), "every_s": int(o.get("detect_every_s", 5)), "cameras": cams}
 

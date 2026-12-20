@@ -238,8 +238,9 @@ class LocalLoop(threading.Thread):
     def build(self, hwaccel):
         import openvino as ov
         cc = config.cameras()[self.cam]
+        mdl = db.kv_get(f"model:{self.cam}") or {}
         w, h = frame_size(self.cam)
-        self.lb = D.Letterbox(int(cc.get("imgsz", 960)), w, h)
+        self.lb = D.Letterbox(int(mdl.get("imgsz") or cc.get("imgsz", 960)), w, h)
         self.size = (w, h)
         url = f"{config.options()['restream_url'].rstrip('/')}/{self.cam}"
         self.reader = D.KeyframeReader(url, self.lb.sw, self.lb.sh, hwaccel=hwaccel, log=self.mgr.log)
