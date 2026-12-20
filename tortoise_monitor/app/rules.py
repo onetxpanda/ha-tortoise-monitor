@@ -114,13 +114,15 @@ def place(cam, box, size, poly):
         return "house"
     if r == "thermal":
         return "thermal"
+    if r == "pool":
+        return "pool"
     if not poly:
         return "yard"
     return "pen" if inside(foot(box, size), poly) else "outside"
 
 
 PLACE_TEXT = {"house": "in his house", "pen": "inside the pen walls", "outside": "outside the pen walls",
-              "yard": "in the yard", "thermal": "in his house (thermal)"}
+              "yard": "in the yard", "thermal": "in his house (thermal)", "pool": "soaking pool"}
 
 
 # ---------------- frames, with their boxes and their safety check ----------------
@@ -199,6 +201,7 @@ def build(c):
     houses = [k for k in cams if cams[k].get("role", "yard") == "house"]
     yards = [k for k in cams if cams[k].get("role", "yard") == "yard"]
     thermals = {k for k in cams if cams[k].get("role") == "thermal"}
+    pools = {k for k in cams if cams[k].get("role") == "pool"}
 
     def seen(cams_, ts):
         q = ",".join("?" * len(cams_))
@@ -209,7 +212,7 @@ def build(c):
         q = ",".join("?" * len(cams_)); h = ts - ts % 3600
         return bool(cams_) and c.execute(f"SELECT 1 FROM cycles WHERE camera IN ({q}) AND hour=? AND n > 0 LIMIT 1", (*cams_, h)).fetchone() is not None
     frames = {}
-    all_files = list(owl.keys()) + [f for f, r in idx.items() if (f in pred or r["camera"] in thermals or r["source"] == "result") and f not in owl]
+    all_files = list(owl.keys()) + [f for f, r in idx.items() if (f in pred or r["camera"] in thermals or r["camera"] in pools or r["source"] == "result") and f not in owl]
     for f in all_files:
         dets = owl.get(f, [])
         r = idx.get(f)
@@ -262,6 +265,10 @@ def check_label(x):
     ck = x["check"]
     strong = x["s"] >= POS or (x["m"] is not None and x["m"] >= MODEL_YES)
     some = x["s"] >= NEG or (x["m"] is not None and x["m"] >= MODEL_SHOW)
+    if role(x["cam"]) == "pool":
+        if x["m"] is not None and x["m"] >= SURE and x["mbox"]:
+            return ("him", x["mbox"])
+        return ("ask", "pool_review")
     if role(x["cam"]) == "thermal":
         in_house = x.get("house_seen")
         if in_house is None and ck is not None:
@@ -306,6 +313,7 @@ def why(x):
         "event_box": f"Frigate event ({x.get('flabel') or 'something'}): something here looks like him ({max(x['s'], x['m'] or 0):.2f})",
         "thermal_review": "Thermal frame while Pickle may be in his house: drag a box on him (or mark Not him)",
         "thermal_out_box": f"House camera says he's out, but thermal detector saw something ({x['m'] or 0:.2f})",
+        "pool_review": "Drag a box around the soaking pool (or mark No pool if it isn't visible)",
         "result_feedback": "Flagged from Results: drag a box on him or mark Not him",
         "uncertain_box": f"Detector wasn't sure ({x['m'] or 0:.2f}): confirm box or mark Not him",
         "coverage_gap": f"Low training coverage in this spot/lighting ({x['m'] or 0:.2f}): confirm to strengthen this area",
@@ -397,7 +405,8 @@ def asked(frames, revs=None):
         if x.get("result"):
             keep[f] = "result_feedback"
             continue
-        if x["ts"] < cutoff:
+        is_pool_bootstrap = (role(x["cam"]) == "pool" and x["m"] is None)
+        if not is_pool_bootstrap and x["ts"] < cutoff:
             continue
 
         lb = light_bucket(x["ts"], x["cam"])
@@ -424,9 +433,9 @@ def asked(frames, revs=None):
             continue
         bkey = ("pos", *cov_cell(x, box), lb) if box else ("neg", lb)
         day = day_of(x)
-        if (x["cam"], day, bkey) in reviewed_day_buckets:
+        if not is_pool_bootstrap and (x["cam"], day, bkey) in reviewed_day_buckets:
             continue
-        dk = (x["cam"], day, bkey, reason)
+        dk = (x["cam"], day, bkey, reason) if not is_pool_bootstrap else (x["cam"], f)
         if dk not in seen:
             seen.add(dk)
             keep[f] = reason
@@ -436,7 +445,7 @@ def asked(frames, revs=None):
 def light_bucket(ts, cam):
     """Lighting / time-of-day stratum for diversity & stratified splits."""
     h = local(ts).hour
-    if role(cam) == "yard":
+    if role(cam) in ("yard", "pool"):
         if 6 <= h < 10:
             return "morning"
         if 10 <= h < 14:

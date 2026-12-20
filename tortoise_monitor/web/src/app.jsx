@@ -200,8 +200,9 @@ function Nav({ route, onPick }) {
     badge: o.runs.proposed.length ? <Badge cls="acc">{o.runs.proposed.length + ' to approve'}</Badge>
       : o.runs.running.length ? <Badge cls="acc">{o.runs.running.length > 1 ? o.runs.running.length + ' running' : 'running'}</Badge> : null,
     needs: open_.length > 0, kids: [['#training', 'All runs', null], ...open_.map(r => [`#training/${r.id}`, `${camName(o, r.camera)} run ${r.id}`, <Sub>{runLab(r)}</Sub>])] });
-  items.push({ key: 'results', href: '#results', label: 'Results', kids: all.map(c => [`#results/${c}`, camName(o, c), <Sub>{o.cams[c].model ? 'run ' + o.cams[c].model.run : 'no detector'}</Sub>]) });
-  const yardFirst = [...camsOf(o, 'yard'), ...all.filter(c => !camsOf(o, 'yard').includes(c))];
+  const detCams = all.filter(c => o.cams[c].role !== 'pool');
+  items.push({ key: 'results', href: '#results', label: 'Results', kids: detCams.map(c => [`#results/${c}`, camName(o, c), <Sub>{o.cams[c].model ? 'run ' + o.cams[c].model.run : 'no detector'}</Sub>]) });
+  const yardFirst = [...camsOf(o, 'yard'), ...detCams.filter(c => !camsOf(o, 'yard').includes(c))];
   items.push({ key: 'heatmap', href: '#heatmap', label: 'Heatmap', kids: yardFirst.map(c => [`#heatmap/${c}`, camName(o, c), null]) });
   const ls = (o.detection || {}).last_seen;
   items.push({ key: 'live', href: '#live', label: 'Live', badge: ls ? <Sub>{PLACE_SHORT[ls.place] || ''}</Sub> : null, kids: [] });
@@ -390,8 +391,8 @@ function Review({ cam, first }) {
           </div>
         </div>
         <div className="actions">
-          <button className="yes" disabled={busy || !(drawn || sel >= 0)} onClick={() => answer('tortoise')}>That's him <kbd>Y</kbd></button>
-          <button className="no" disabled={busy} onClick={() => answer('none')}>Not in this frame <kbd>N</kbd></button>
+          <button className="yes" disabled={busy || !(drawn || sel >= 0)} onClick={() => answer('tortoise')}>{ov && ov.cams[it.cam]?.role === 'pool' ? 'Pool here' : "That's him"} <kbd>Y</kbd></button>
+          <button className="no" disabled={busy} onClick={() => answer('none')}>{ov && ov.cams[it.cam]?.role === 'pool' ? 'No pool' : 'Not in this frame'} <kbd>N</kbd></button>
           <button disabled={busy} onClick={() => answer('skip')}>Can't tell <kbd>S</kbd></button>
           <button disabled={busy} onClick={undo}>Undo <kbd>Z</kbd></button>
         </div>
@@ -1183,16 +1184,21 @@ function Live() {
       </> : <p className="mut">Not seen since detection started.</p>}
     </div>
     <div className="cards" style={{ marginTop: 12 }}>
-      {Object.entries(st.cameras).map(([cam, c]) => (
+      {Object.entries(st.cameras).map(([cam, c]) => {
+        const isPool = ov && ov.cams[cam]?.role === 'pool';
+        const pl = isPool && st.pool && st.pool.pool_cam === cam ? st.pool : null;
+        return (
         <div className="card" key={cam}>
           <h3>{camName(ov, cam)}</h3>
-          <p>{c.fresh ? <><span className="pill ok">Running</span> on {c.device || c.source}</> : c.model ? <span className="pill bad">Not running</span> : <span className="pill">No detector in use</span>}</p>
+          <p>{c.fresh ? <><span className="pill ok">{isPool ? 'Periodic (10m)' : 'Running'}</span> on {c.device || c.source}</> : c.model ? <span className="pill bad">Not running</span> : <span className="pill">No detector in use</span>}</p>
           {c.model ? <p className="mut">Detector: run {c.model.run}</p> : <p className="mut">Put a finished run in use under Training.</p>}
-          {c.ts ? <p className="mut">Last result {ago(c.ts)}{c.ms != null ? ` · ${(+c.ms).toFixed(0)} ms` : ''} · {c.seen ? `seen, ${PLACE[c.place] || c.place}` : 'not seen'}</p> : null}
+          {isPool && pl && pl.ellipse ? <p className="mut">Located at ({pl.ellipse[0]}%, {pl.ellipse[1]}%) · {(+pl.score).toFixed(2)}</p> : null}
+          {c.ts ? <p className="mut">Last result {ago(c.ts)}{c.ms != null ? ` · ${(+c.ms).toFixed(0)} ms` : ''} · {c.seen ? (isPool ? 'pool located' : `seen, ${PLACE[c.place] || c.place}`) : 'not seen'}</p> : null}
           {c.local_running && <p className="mut">No training server is reporting, so this add-on is detecting.</p>}
           {c.local_error && <p className="err">{c.local_error}</p>}
         </div>
-      ))}
+        );
+      })}
     </div>
     <p className="mut" style={{ marginTop: 12 }}>The main detector is a training server (see Training servers). When it stops reporting, this add-on runs the same detector itself until it’s back.</p>
   </>;

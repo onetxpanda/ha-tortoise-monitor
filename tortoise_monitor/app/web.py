@@ -23,7 +23,7 @@ def item_json(x, revs):
 
 
 def cam_name(cam):
-    return {"yard": "Yard", "house": "House"}.get(rules.role(cam), cam)
+    return {"yard": "Yard", "house": "House", "pool": "Soaking Pool"}.get(rules.role(cam), cam)
 
 
 def hull(pts):

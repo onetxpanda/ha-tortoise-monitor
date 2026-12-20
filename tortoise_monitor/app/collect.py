@@ -10,7 +10,7 @@ Frigate's API (never the cameras directly).
 
 Frames go to frames/<camera>/<YYYY-MM-DD>/ under the media folder, one row
 each in the database. Already-saved frames are skipped."""
-import io, json, os, threading, time, urllib.error, urllib.request
+import io, json, os, shutil, threading, time, urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 from . import config, db, ha, rules
@@ -100,7 +100,7 @@ def run_once(log=print):
         after = int(now) - EVENT_DAYS * 86400
         jobs = []
         for cam, cc in config.cameras().items():
-            if cc.get("role") == "thermal":
+            if cc.get("role") in ("thermal", "pool"):
                 continue
             has_recs = False
             try:
@@ -153,10 +153,94 @@ def _is_flat_frame(data):
         return True
 
 
+def _link_pool_frame(src_row, pool_cam):
+    """Hard-link (or copy) a full-res source frame into `pool_cam` with 0 extra disk space."""
+    src_path = os.path.join(config.FRAMES, src_row["file"])
+    if not os.path.exists(src_path):
+        return False
+    ts = float(src_row["ts"])
+    day = rules.local(ts).strftime("%Y-%m-%d")
+    rel = f"{pool_cam}/{day}/{pool_cam}-{int(ts)}.jpg"
+    dst_path = os.path.join(config.FRAMES, rel)
+    os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+    if not os.path.exists(dst_path):
+        try:
+            os.link(src_path, dst_path)
+        except OSError:
+            shutil.copy2(src_path, dst_path + ".part")
+            os.replace(dst_path + ".part", dst_path)
+    c = db.connect()
+    c.execute("INSERT OR IGNORE INTO frames(file, camera, ts, source, event_id, frigate_label, frigate_score, w, h, bytes, added)"
+              " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+              (rel, pool_cam, ts, "continuous", None, None, None, src_row["w"], src_row["h"], src_row["bytes"], time.time()))
+    c.commit()
+    return True
+
+
+def _sync_pool_frames(cam, cc, log=print):
+    """Seed diverse full-res Yard frames into a `pool` target (hard-linked, 0 extra bytes),
+    then add at most 1 fresh daytime frame per `collect_every_s`."""
+    src_cam = (cc.get("source_camera") or "").strip()
+    if not src_cam:
+        src_cam = next((k for k, v in config.cameras().items() if v.get("role") == "yard"), "")
+    if not src_cam:
+        return
+    c = db.connect()
+    have_ts = {int(r["ts"]) for r in c.execute("SELECT ts FROM frames WHERE camera=? AND deleted IS NULL", (cam,))}
+    if len(have_ts) < 30:
+        # Seed up to 30 diverse full-res daytime/dusk/night frames across distinct days & lighting buckets
+        rows = c.execute(
+            "SELECT file, ts, w, h, bytes FROM frames WHERE camera=? AND deleted IS NULL "
+            "AND source='continuous' AND COALESCE(w, 0) >= 1280 ORDER BY ts DESC LIMIT 5000",
+            (src_cam,),
+        ).fetchall()
+        picked = []
+        seen_buckets = set()
+        # Pass 1: newest frame per (day, light_bucket), daytime first
+        for daytime_only in (True, False):
+            for r in rows:
+                if len(have_ts) + len(picked) >= 30:
+                    break
+                if int(r["ts"]) in have_ts:
+                    continue
+                lb = rules.light_bucket(r["ts"], src_cam)
+                if daytime_only and lb == "night":
+                    continue
+                bk = (rules.local(r["ts"]).strftime("%Y-%m-%d"), lb)
+                if bk in seen_buckets:
+                    continue
+                seen_buckets.add(bk)
+                picked.append(r)
+        # Pass 2: if still under 30 (e.g. few distinct days), sample spread-out daytime frames
+        if len(have_ts) + len(picked) < 30:
+            picked_ts = {int(r["ts"]) for r in picked} | have_ts
+            day_rows = [r for r in rows if int(r["ts"]) not in picked_ts and rules.light_bucket(r["ts"], src_cam) != "night"]
+            need = 30 - len(have_ts) - len(picked)
+            if day_rows and need > 0:
+                step = max(1, len(day_rows) // need)
+                for r in day_rows[::step][:need]:
+                    picked.append(r)
+        added = sum(1 for r in picked if _link_pool_frame(r, cam))
+        if added:
+            log(f"pool collection {cam}: seeded {added} full-res frames from {src_cam}")
+        return
+    # Ongoing: link newest daytime full-res frame from src_cam
+    if not (6 <= rules.local(time.time()).hour < 19):
+        return
+    r = c.execute(
+        "SELECT file, ts, w, h, bytes FROM frames WHERE camera=? AND deleted IS NULL "
+        "AND source='continuous' AND COALESCE(w, 0) >= 1280 ORDER BY ts DESC LIMIT 1",
+        (src_cam,),
+    ).fetchone()
+    if r and int(r["ts"]) not in have_ts:
+        _link_pool_frame(r, cam)
+
+
 def collect_live_once(log=print):
     """Grab one live JPEG per due camera (house, yard, thermal) from Frigate's go2rtc
     HTTP API (falling back to Frigate latest.jpg / HA camera_proxy). Works without
-    Frigate disk recording enabled; thermal cameras stay gated on thermal_active_entity."""
+    Frigate disk recording enabled; thermal cameras stay gated on thermal_active_entity.
+    Pool targets hard-link full-res frames from their source yard camera."""
     cams = config.cameras()
     if not cams:
         return
@@ -167,7 +251,7 @@ def collect_live_once(log=print):
         now = time.time()
         due = []
         for k, cc in cams.items():
-            step = int(cc.get("collect_every_s", 60))
+            step = int(cc.get("collect_every_s", 3600 if cc.get("role") == "pool" else 60))
             if cc.get("role") == "yard" and not (6 <= rules.local(now).hour < 19):
                 # Nighttime yard thinning: at most 1 frame every 5 min
                 step = max(step, 300)
@@ -182,6 +266,13 @@ def collect_live_once(log=print):
         frigate = (o.get("frigate_url") or "http://ccab4aaf-frigate-fa:5000").rstrip("/")
         thermal_ok = None
         for cam, cc in due:
+            if cc.get("role") == "pool":
+                try:
+                    _sync_pool_frames(cam, cc, log)
+                except Exception as e:
+                    log(f"pool collection {cam}: {e}")
+                _live_last[cam] = time.time()
+                continue
             is_thermal = (cc.get("role") == "thermal")
             if is_thermal and gate_ent and gate_val:
                 if thermal_ok is None:

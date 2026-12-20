@@ -67,7 +67,7 @@ def frame_size(cam):
     if r:
         return (r["w"], r["h"])
     rl = rules.role(cam)
-    return (2688, 1512) if rl == "yard" else (256, 192) if rl == "thermal" else (2560, 1440)
+    return (2688, 1512) if rl in ("yard", "pool") else (256, 192) if rl == "thermal" else (2560, 1440)
 
 
 def _parse_exclude_zones(raw):
@@ -97,59 +97,6 @@ def _parse_pool_zone(raw):
     if len(raw) >= 3 and isinstance(raw[0], list):
         return ("poly", raw)
     return None
-
-
-def _detect_blue_pool(jpeg_bytes, poly):
-    """Locate the bright cyan soaking pool inside the pen outline polygon.
-    Uses a tight bright-cyan mask (excluding muted slate-blue structures like the house)
-    and fits an ellipse to only the single largest connected component.
-    Returns [cx, cy, rx, ry] in % of frame, or None if not clearly visible."""
-    if not jpeg_bytes or not poly:
-        return None
-    from PIL import Image, ImageDraw
-    im = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
-    im.thumbnail((240, 135))
-    w, h = im.size
-    pm = Image.new("L", (w, h), 0)
-    ImageDraw.Draw(pm).polygon([(p[0] * w, p[1] * h) for p in poly], fill=255)
-    in_pen = np.asarray(pm) > 0
-    arr = np.asarray(im, dtype=np.int16)
-    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
-    # Bright cyan pool: high G and B, very low R (slate-blue house has G-R ~40-50, pool has G-R >150)
-    cyan = in_pen & (b > 150) & (g > 150) & ((b - r) > 95) & ((g - r) > 85)
-    ys_all, xs_all = np.where(cyan)
-    if len(xs_all) < 25:
-        return None
-    # Extract the single largest 4-connected blob so separate blue objects can never merge
-    visited = np.zeros((h, w), dtype=bool)
-    best_pts = []
-    for y0, x0 in zip(ys_all.tolist(), xs_all.tolist()):
-        if visited[y0, x0]:
-            continue
-        stack = [(y0, x0)]
-        visited[y0, x0] = True
-        comp = []
-        while stack:
-            cy_, cx_ = stack.pop()
-            comp.append((cy_, cx_))
-            for ny, nx in ((cy_ - 1, cx_), (cy_ + 1, cx_), (cy_, cx_ - 1), (cy_, cx_ + 1)):
-                if 0 <= ny < h and 0 <= nx < w and cyan[ny, nx] and not visited[ny, nx]:
-                    visited[ny, nx] = True
-                    stack.append((ny, nx))
-        if len(comp) > len(best_pts):
-            best_pts = comp
-    area_pct = len(best_pts) / float(w * h) * 100.0
-    if not (0.5 <= area_pct <= 12.0):
-        return None
-    ys = np.array([p[0] for p in best_pts])
-    xs = np.array([p[1] for p in best_pts])
-    x1, x2 = np.percentile(xs, [2, 98])
-    y1, y2 = np.percentile(ys, [2, 98])
-    cx, cy = (x1 + x2) / 2.0 / w * 100.0, (y1 + y2) / 2.0 / h * 100.0
-    rx, ry = (x2 - x1) / 2.0 / w * 100.0, (y2 - y1) / 2.0 / h * 100.0
-    if not (3.0 <= rx <= 18.0 and 3.0 <= ry <= 20.0):
-        return None
-    return [round(cx, 2), round(cy, 2), round(rx, 2), round(ry, 2)]
 
 
 def _point_in_pool(x, y, pool):
@@ -301,8 +248,10 @@ class Manager:
         self._yard_last_ts = 0.0
         self._pool_since = None
         self._pool_last_in = 0.0
-        self._pool_auto = db.kv_get("pool_auto", None)       # {"cam", "ellipse": [cx,cy,rx,ry], "ts"}
+        self._pool_auto = db.kv_get("pool_auto", None)       # {"cam", "pool_cam", "run", "score", "ellipse": [cx,cy,rx,ry], "ts"}
         self._pool_scan_at = 0.0
+        self._pool_model_run = None
+        self._pool_det = None                                # (run_id, OpenVinoDetector) cached for periodic scans
         self._stats_scan_at = 0.0
         self._thermal_valid = False
         self._thermal_pushed_at = 0.0
@@ -1019,31 +968,92 @@ class Manager:
             self.log(f"stats: refresh failed: {e}")
 
     def _scan_pool(self):
-        """Periodically locate the bright cyan soaking pool inside the yard pen outline."""
+        """Periodically locate the soaking pool using the trained `pool` YOLO model."""
         import urllib.request
-        for cam, cfg in config.cameras().items():
-            if rules.role(cam) != "yard":
+        from PIL import Image
+        cams = config.cameras()
+        pool_cams = [(k, v) for k, v in cams.items() if v.get("role") == "pool"]
+        if not pool_cams:
+            return
+        o = config.options()
+        go2rtc = (o.get("go2rtc_url") or "http://ccab4aaf-frigate-fa:1984").rstrip("/")
+        frigate = (o.get("frigate_url") or "http://ccab4aaf-frigate-fa:5000").rstrip("/")
+        for pool_cam, pcfg in pool_cams:
+            src_cam = (pcfg.get("source_camera") or "").strip() or next((k for k, v in cams.items() if v.get("role") == "yard"), "")
+            if not src_cam:
                 continue
-            if _parse_pool_zone(cfg.get("pool_zone")) is not None:
-                continue  # manual override configured
-            poly = rules.outline(cam)
-            if not poly:
+            if _parse_pool_zone((cams.get(src_cam) or {}).get("pool_zone")) is not None:
+                continue  # manual override configured on source yard camera
+            m = db.kv_get(f"model:{pool_cam}")
+            if not m or not os.path.exists(model_files(m["run"])["xml"]):
+                with self.lock:
+                    had = self._pool_auto is not None
+                    self._pool_auto = None
+                if had:
+                    db.kv_set("pool_auto", None)
+                    self.log(f"pool: cleared cached pool zone (no trained {pool_cam} model active)")
                 continue
             try:
-                url = config.options()["frigate_url"].rstrip("/") + f"/api/{cam}/latest.jpg"
-                with urllib.request.urlopen(url, timeout=8) as r:
-                    jpg = r.read()
-                ell = _detect_blue_pool(jpg, poly)
-                if ell:
-                    with self.lock:
+                jpg = b""
+                for url in (f"{go2rtc}/api/frame.jpeg?src={src_cam}", f"{frigate}/api/{src_cam}/latest.jpg"):
+                    try:
+                        with urllib.request.urlopen(url, timeout=12) as r:
+                            jpg = r.read()
+                        if len(jpg) >= 10_000 and jpg.startswith(b"\xff\xd8"):
+                            break
+                    except Exception:
+                        jpg = b""
+                if not (len(jpg) >= 10_000 and jpg.startswith(b"\xff\xd8")):
+                    continue
+                with Image.open(io.BytesIO(jpg)) as im:
+                    im = im.convert("RGB")
+                    w, h = im.size
+                    imgsz = int(m.get("imgsz") or pcfg.get("imgsz", 640))
+                    lb = D.Letterbox(imgsz, w, h)
+                    rgb = np.asarray(im.resize((lb.sw, lb.sh), Image.BILINEAR))
+                if not self._pool_det or self._pool_det[0] != m["run"]:
+                    self._pool_det = (m["run"], D.OpenVinoDetector(model_files(m["run"])["xml"], "CPU", "rgb", cache_dir=config.OV_CACHE))
+                t0 = time.time()
+                dets = D.decode(self._pool_det[1](lb.pad_rgb(rgb)), lb)
+                ms = (time.time() - t0) * 1000.0
+                poly = rules.outline(src_cam)
+                hit = None
+                for sc, bx in dets:
+                    if sc < rules.MODEL_YES:
+                        break
+                    cxn = (bx[0] + bx[2]) * 0.5 / max(1, w)
+                    cyn = (bx[1] + bx[3]) * 0.5 / max(1, h)
+                    if poly and not rules.inside((cxn, cyn), poly):
+                        continue
+                    hit = (sc, bx)
+                    break
+                now = time.time()
+                with self.lock:
+                    st = self.cam(pool_cam)
+                    st.update(source="local (10m)", device="this add-on, CPU", ts=now, ms=round(ms, 1),
+                              seen=bool(hit), place="pool" if hit else None,
+                              score=round(hit[0], 4) if hit else None, run=m["run"])
+                    if hit:
+                        sc, bx = hit
+                        ell = [
+                            round((bx[0] + bx[2]) * 50.0 / w, 2),
+                            round((bx[1] + bx[3]) * 50.0 / h, 2),
+                            round((bx[2] - bx[0]) * 50.0 / w, 2),
+                            round((bx[3] - bx[1]) * 50.0 / h, 2),
+                        ]
                         prev = (self._pool_auto or {}).get("ellipse")
-                        self._pool_auto = {"cam": cam, "ellipse": ell, "ts": time.time()}
+                        prev_run = (self._pool_auto or {}).get("run")
+                        self._pool_auto = {"cam": src_cam, "pool_cam": pool_cam, "run": m["run"],
+                                           "score": round(sc, 3), "ellipse": ell, "ts": now}
                         snap = dict(self._pool_auto)
+                    else:
+                        snap = None
+                if snap:
                     db.kv_set("pool_auto", snap)
-                    if not prev or any(abs(a - b) >= 1.5 for a, b in zip(prev, ell)):
-                        self.log(f"pool: auto-located {cam} at {ell}")
+                    if prev_run != m["run"] or not prev or any(abs(a - b) >= 1.5 for a, b in zip(prev, snap["ellipse"])):
+                        self.log(f"pool: model run {m['run']} located {src_cam} pool at {snap['ellipse']} ({snap['score']:.2f})")
             except Exception as e:
-                self.log(f"pool: scan {cam}: {e}")
+                self.log(f"pool: scan {pool_cam}: {e}")
 
     def _loop(self):
         """Every 2 s: hand each camera to the server or to this add-on."""
@@ -1056,13 +1066,20 @@ class Manager:
 
     def tick(self):
         now = time.time()
+        cams = config.cameras()
+        pool_runs = tuple((k, (db.kv_get(f"model:{k}") or {}).get("run")) for k, v in cams.items() if v.get("role") == "pool")
+        if pool_runs != self._pool_model_run:
+            self._pool_model_run = pool_runs
+            self._pool_scan_at = 0.0
         if now - self._pool_scan_at >= 600.0:
             self._pool_scan_at = now
             threading.Thread(target=self._scan_pool, daemon=True).start()
         if now - self._stats_scan_at >= 900.0:
             self._stats_scan_at = now
             threading.Thread(target=self._refresh_stats, daemon=True).start()
-        for cam in config.cameras():
+        for cam, cc in cams.items():
+            if cc.get("role") == "pool":
+                continue
             st = self.cam(cam)
             m = db.kv_get(f"model:{cam}")
             server_ok = now - st["server_ts"] < server_fresh_s()
@@ -1080,12 +1097,13 @@ class Manager:
 
     def status(self):
         now = time.time(); out = {}
-        for cam in config.cameras():
+        for cam, cc in config.cameras().items():
             st = dict(self.cam(cam))
             loop = self.local.get(cam)
             st["local_running"] = bool(loop and loop.is_alive())
             st["local_error"] = loop.error if loop else None
-            st["fresh"] = st["ts"] is not None and now - st["ts"] < STALE_S
+            stale = 900.0 if cc.get("role") == "pool" else STALE_S
+            st["fresh"] = st["ts"] is not None and now - st["ts"] < stale
             st["model"] = db.kv_get(f"model:{cam}")
             out[cam] = st
-        return {"cameras": out, "last_seen": self.last_seen, "location": self.location}
+        return {"cameras": out, "last_seen": self.last_seen, "location": self.location, "pool": self._pool_auto}

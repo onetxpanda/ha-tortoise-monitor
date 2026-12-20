@@ -141,6 +141,8 @@ def detect_assignment(srv_id, c, base):
     from .detection import frame_size, model_files
     cams = []
     for cam, cc in config.cameras().items():
+        if cc.get("role") == "pool":
+            continue
         mdl = db.kv_get(f"model:{cam}", None, c)
         if mdl and os.path.exists(model_files(mdl["run"])["xml"]):
             cams.append({"name": cam, "url": f"{base}/{cam}", "run": mdl["run"], "imgsz": int(mdl.get("imgsz") or cc.get("imgsz", 960)),
@@ -266,7 +268,7 @@ def label_targets(c):
     middles = {v[len(v) // 2] for v in mid.values()}
     return [r for r in c.execute("SELECT f.file, f.camera, f.source, f.ts FROM frames f WHERE f.deleted IS NULL AND NOT EXISTS"
                                  " (SELECT 1 FROM owl o WHERE o.file=f.file AND o.mode='full') ORDER BY f.ts DESC")
-            if rules.role(r["camera"]) != "thermal" and (r["file"] in at_check or r["source"] == "event_snapshot" or r["file"] in middles)]
+            if rules.role(r["camera"]) not in ("thermal", "pool") and (r["file"] in at_check or r["source"] == "event_snapshot" or r["file"] in middles)]
 
 
 def make_label_jobs(F):
@@ -313,7 +315,8 @@ def propose_runs(F):
         k = rules.dataset(F.frames, revs, cam)[1]
         last = c.execute("SELECT counts FROM runs WHERE camera=? ORDER BY id DESC LIMIT 1", (cam,)).fetchone()
         if last is None or k["in_use_run"] is None:
-            min_pos = 50 if rules.role(cam) == "thermal" else 150
+            r_cam = rules.role(cam)
+            min_pos = 20 if r_cam == "pool" else 50 if r_cam == "thermal" else 150
             due = last is None and k["pos"] >= min_pos
         else:
             lk = json.loads(last["counts"] or "{}")
