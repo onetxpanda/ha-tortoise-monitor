@@ -167,6 +167,26 @@ def snapshot_jpeg(rgb, cam, box_frame, size, poly):
     return buf.getvalue()
 
 
+def _full_res_snapshot(cam, is_thermal=False):
+    """Grab one full-resolution native JPEG from go2rtc so Results snapshots saved for
+    training are never downscaled to the inference model's imgsz."""
+    import urllib.request
+    from PIL import Image
+    go2rtc = (config.options().get("go2rtc_url") or "http://ccab4aaf-frigate-fa:1984").rstrip("/")
+    min_bytes = 1500 if is_thermal else 10_000
+    try:
+        with urllib.request.urlopen(f"{go2rtc}/api/frame.jpeg?src={cam}", timeout=5) as r:
+            data = r.read()
+        if len(data) >= min_bytes and data.startswith(b"\xff\xd8"):
+            with Image.open(io.BytesIO(data)) as im:
+                w, h = im.size
+            if w > 0 and h > 0:
+                return data, w, h
+    except Exception:
+        pass
+    return None, 0, 0
+
+
 def raw_jpeg(rgb):
     """Clean unannotated frame saved alongside a live snapshot so it can be fed back into training."""
     from PIL import Image
@@ -336,9 +356,12 @@ class Manager:
                 self.log(f"snapshot {cam}: {e}")
             if rgb is not None:
                 jp = snapshot_jpeg(rgb, cam, top[1], size, poly)
-                raw_jp = raw_jpeg(rgb)
+                raw_jp, raw_w, raw_h = _full_res_snapshot(cam, is_thermal)
+                if not raw_jp:
+                    raw_jp = raw_jpeg(rgb)
+                    raw_w, raw_h = int(rgb.shape[1]), int(rgb.shape[0])
                 meta = json.dumps({"ts": ts, "run": run, "score": top[0], "box": top[1],
-                                   "w": int(rgb.shape[1]), "h": int(rgb.shape[0]),
+                                   "w": raw_w, "h": raw_h,
                                    "det_w": size[0], "det_h": size[1], "place": place})
                 targets = (f"{cam}.jpg",) if is_thermal else (f"{cam}.jpg", "last.jpg")
                 for name in targets:
