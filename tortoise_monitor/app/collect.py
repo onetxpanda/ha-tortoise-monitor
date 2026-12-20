@@ -98,7 +98,7 @@ def run_once(log=print):
         c = db.connect(); have = _have(c)
         missing = {(r["camera"], r["ts"]) for r in c.execute("SELECT camera, ts FROM missing")}
         after = int(now) - EVENT_DAYS * 86400
-        jobs, snaps = [], []
+        jobs = []
         for cam, cc in config.cameras().items():
             if cc.get("role") == "thermal":
                 continue
@@ -107,6 +107,8 @@ def run_once(log=print):
                 has_recs = bool(_get(f"/{cam}/recordings/summary"))
             except Exception:
                 has_recs = False
+            if not has_recs:
+                continue
             events = _get(f"/events?cameras={cam}&after={after}&limit=10000&include_thumbnails=0")
             for e in events:
                 if e.get("end_time") is None:
@@ -114,38 +116,19 @@ def run_once(log=print):
                 data = e.get("data") or {}
                 meta = {"source": "event", "event_id": e["id"], "frigate_label": e["label"], "frigate_score": data.get("top_score")}
                 t0, t1 = float(e["start_time"]), float(e["end_time"])
-                if has_recs and t1 > now - WINDOW:
+                if t1 > now - WINDOW:
                     n = min(EVENT_MAX_FRAMES, max(1, int((t1 - t0) // EVENT_STEP) + 1))
                     for ts in sorted({round(t0 + (t1 - t0) * i / max(1, n - 1), 1) for i in range(n)}):
                         jobs.append((cam, ts, meta))
-                if e.get("has_snapshot"):
-                    snap = data.get("snapshot") or {}
-                    snaps.append((cam, e["id"], {**meta, "source": "event_snapshot", "ts": snap.get("frame_time") or e["start_time"]}))
-            if has_recs:
-                step = int(cc.get("collect_every_s", 60))
-                for ts in range((int(now) - WINDOW) // step * step + step, int(now) - SETTLE, step):
-                    if rules.wanted(cam, "continuous", ts):
-                        jobs.append((cam, ts, {"source": "continuous"}))
+            step = int(cc.get("collect_every_s", 60))
+            for ts in range((int(now) - WINDOW) // step * step + step, int(now) - SETTLE, step):
+                if rules.wanted(cam, "continuous", ts):
+                    jobs.append((cam, ts, {"source": "continuous"}))
         with ThreadPoolExecutor(PARALLEL) as pool:
             for (cam, _, meta), res in zip(jobs, pool.map(lambda j: _fetch(j, have, missing), jobs)):
                 k = f"{cam} {meta['source']} {res}"; counts[k] = counts.get(k, 0) + 1
-        for cam, eid, meta in snaps:
-            rel = f"{cam}/snapshots/{cam}-snap-{eid}.jpg"
-            if rel in have:
-                res = "have"
-            else:
-                try:
-                    with urllib.request.urlopen(f"{config.options()['frigate_url']}/api/events/{eid}/snapshot.jpg?bbox=0&timestamp=0&crop=0", timeout=60) as r:
-                        data = r.read()
-                    if data.startswith(b"\xff\xd8"):
-                        store(rel, data, {"camera": cam, **meta}); res = "saved"
-                    else:
-                        res = "error"
-                except Exception:
-                    res = "error"
-            k = f"{cam} snapshot {res}"; counts[k] = counts.get(k, 0) + 1
         state.update(last_ok=True)
-        log("collection: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items()) if "have" not in k))
+        log("collection: " + (", ".join(f"{k} {v}" for k, v in sorted(counts.items()) if "have" not in k) or "live snapshots only (no Frigate recordings)"))
     except Exception as e:
         state.update(last_ok=False, error=str(e)); log(f"collection failed: {e}")
     finally:

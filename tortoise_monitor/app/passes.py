@@ -17,7 +17,7 @@ def waiting(c=None):
     for cam in config.cameras():
         m = db.kv_get(f"model:{cam}", None, c)
         if m:
-            out[cam] = c.execute("SELECT COUNT(*) FROM frames f WHERE f.camera=? AND f.deleted IS NULL AND NOT EXISTS"
+            out[cam] = c.execute("SELECT COUNT(*) FROM frames f WHERE f.camera=? AND f.deleted IS NULL AND f.source != 'event_snapshot' AND NOT EXISTS"
                                  " (SELECT 1 FROM preds p WHERE p.file=f.file AND p.run=?)", (cam, m["run"])).fetchone()[0]
     return out
 
@@ -43,7 +43,7 @@ def run_once(log=print, budget_s=600):
             if not m or not os.path.exists(model_files(m["run"])["xml"]):
                 continue
             det = D.OpenVinoDetector(model_files(m["run"])["xml"], dev, "rgb", cache_dir=config.OV_CACHE)
-            rows = c.execute("SELECT f.file, f.w, f.h FROM frames f WHERE f.camera=? AND f.deleted IS NULL AND NOT EXISTS"
+            rows = c.execute("SELECT f.file, f.w, f.h FROM frames f WHERE f.camera=? AND f.deleted IS NULL AND f.source != 'event_snapshot' AND NOT EXISTS"
                              " (SELECT 1 FROM preds p WHERE p.file=f.file AND p.run=?) ORDER BY f.ts DESC LIMIT 2000", (cam, m["run"])).fetchall()
             imgsz = int(config.cameras()[cam].get("imgsz", 960))
             # Results are written 50 at a time in one short write. A write left open

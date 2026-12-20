@@ -257,6 +257,8 @@ def best_box(x):
 def check_label(x):
     """What the safety check at this frame's moment says: ('him', box),
     ('not', None), ('ask', reason) or (None, None) (no check, or not usable)."""
+    if x["snap"]:
+        return None, None
     ck = x["check"]
     strong = x["s"] >= POS or (x["m"] is not None and x["m"] >= MODEL_YES)
     some = x["s"] >= NEG or (x["m"] is not None and x["m"] >= MODEL_SHOW)
@@ -322,7 +324,10 @@ def context(revs, frames):
 
 def final(x, rev, ctx=None):
     """(label, box, source): label pos/neg/uncertain/skip/unused; source you.
-    Only human-reviewed frames enter the training set; auto-labelled frames are ignored."""
+    Only full-resolution human-reviewed frames enter the training set; low-res
+    Frigate event snapshots (640x360 detect substream) and auto-labels are ignored."""
+    if x.get("snap"):
+        return "unused", None, None
     if rev:
         if rev["verdict"] == "tortoise":
             return "pos", json.loads(rev["box"]), "you"
@@ -374,7 +379,7 @@ def asked(frames, revs=None):
     reviewed_day_buckets = set()
     for f, rev in revs.items():
         x = frames.get(f)
-        if not x or x["ts"] < cutoff:
+        if not x or x["snap"] or x["ts"] < cutoff:
             continue
         lb = light_bucket(x["ts"], x["cam"])
         lab, rbox, _ = final(x, rev)
@@ -382,12 +387,12 @@ def asked(frames, revs=None):
         bkey = ("pos", *cov_cell(x, box), lb) if box else ("neg", lb)
         reviewed_day_buckets.add((x["cam"], day_of(x), bkey))
 
-    explicit_asks = {"outside", "in_nobox", "out_box", "in_yardbox", "event_box", "thermal_out_box", "snapshot"}
+    explicit_asks = {"outside", "in_nobox", "out_box", "in_yardbox", "event_box", "thermal_out_box"}
     keep = {}
     seen = set()
     for x in sorted(frames.values(), key=lambda x: -x["ts"]):
         f = x["file"]
-        if f in revs:
+        if f in revs or x["snap"]:
             continue
         if x.get("result"):
             keep[f] = "result_feedback"
