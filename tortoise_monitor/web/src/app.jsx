@@ -408,13 +408,15 @@ function Review({ cam, first, cls }) {
       : !it ? <div className="card"><p>{isClsOnly ? `All ${cls} labels are complete!` : 'Nothing left to review here. New frames come in every hour.'}</p><div className="row"><button disabled={busy} onClick={undo}>Undo the last answer</button>{isClsOnly && <button onClick={() => { location.hash = `#dataset/${enc(cam)}`; }}>Back to Training set</button>}</div></div>
       : <div>
         <p style={{ margin: '0 0 8px' }}><b>{it.camName}</b> · {it.when} · {it.why}{!isClsOnly && it.review && <> · <span className="pill acc">your earlier answer: {it.review.verdict}</span></>}</p>
-        {hasMultiPool && <div className="row" style={{ gap: 8, margin: '0 0 8px', alignItems: 'center' }}>
+        {hasMultiPool && <div className="row" style={{ gap: 8, margin: '0 0 8px', alignItems: 'center', flexWrap: 'wrap' }}>
           <span className="mut" style={{ fontSize: 13 }}>Drawing:</span>
           <span className="seg" style={{ marginLeft: 0 }}>
-            <button className={drawCls === 'tortoise' ? 'on' : ''} onClick={() => setDrawCls('tortoise')}>Tortoise</button>
-            <button className={drawCls === 'pool' ? 'on' : ''} onClick={() => setDrawCls('pool')}>Pool {poolBox ? '✓' : ''}</button>
+            <button className={drawCls === 'tortoise' ? 'on' : ''} onClick={() => setDrawCls('tortoise')}>Tortoise {(drawn || sel >= 0) ? '✓' : ''}</button>
+            <button className={drawCls === 'pool' ? 'on' : ''} onClick={() => setDrawCls('pool')}>Pool {poolBox ? '✓' : poolTouched ? '(none)' : ''}</button>
           </span>
-          {poolBox && <button style={{ fontSize: 12, padding: '2px 8px' }} onClick={() => { setPoolBox(null); setPoolTouched(true); }}>Clear pool</button>}
+          {poolBox
+            ? <button style={{ fontSize: 12, padding: '2px 8px' }} onClick={() => { setPoolBox(null); setPoolTouched(true); }}>Mark no pool</button>
+            : !poolTouched && <button style={{ fontSize: 12, padding: '2px 8px' }} onClick={() => { setPoolBox(null); setPoolTouched(true); }}>No pool in frame</button>}
         </div>}
         <div className="pics">
           <div className="pic" ref={frameRef} {...drawing(mapFrame, true)}>
@@ -439,8 +441,16 @@ function Review({ cam, first, cls }) {
           </div>
         </div>
         <div className="actions">
-          <button className="yes" disabled={busy || !(drawn || (!isClsOnly && sel >= 0))} onClick={() => answer('tortoise')}>{isPoolMode ? 'Pool here' : "That's him"} <kbd>Y</kbd></button>
-          <button className="no" disabled={busy} onClick={() => answer('none')}>{isPoolMode ? 'No pool' : 'Not in this frame'} <kbd>N</kbd></button>
+          <button className="yes" disabled={busy || !(drawn || (!isClsOnly && sel >= 0))} onClick={() => answer('tortoise')}>
+            {hasMultiPool
+              ? (poolBox ? 'Save · Tortoise + Pool' : poolTouched ? 'Save · Tortoise (no pool)' : 'Save · Tortoise')
+              : (isPoolMode ? 'Pool here' : "That's him")} <kbd>Y</kbd>
+          </button>
+          <button className="no" disabled={busy} onClick={() => answer('none')}>
+            {hasMultiPool
+              ? (poolBox ? 'Save · No tortoise + Pool' : poolTouched ? 'Save · Neither' : 'Save · No tortoise')
+              : (isPoolMode ? 'No pool' : 'Not in this frame')} <kbd>N</kbd>
+          </button>
           <button disabled={busy} onClick={() => answer('skip')}>Can't tell <kbd>S</kbd></button>
           <button disabled={busy} onClick={undo}>Undo <kbd>Z</kbd></button>
         </div>
