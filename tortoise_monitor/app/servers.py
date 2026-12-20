@@ -339,7 +339,7 @@ def run_action(F, rid, action, body):
     if action in ("approve", "decline"):
         if r["status"] != "proposed":
             raise ValueError("this run is not waiting for a decision")
-        F.refresh(force=True)
+        F.refresh()
         items, k = rules.dataset(F.frames, rules.reviews(c), r["camera"])
         if action == "decline":
             c.execute("UPDATE runs SET status='declined', decided=?, counts=? WHERE id=?", (now, json.dumps(k), rid))
@@ -388,7 +388,7 @@ def propose(F, cam):
     c = db.connect()
     if c.execute("SELECT 1 FROM runs WHERE camera=? AND status IN ('proposed','approved','running')", (cam,)).fetchone():
         raise ValueError("a run for this camera is already waiting or running")
-    F.refresh(force=True)
+    F.refresh()
     k = rules.dataset(F.frames, rules.reviews(c), cam)[1]
     c.execute("INSERT INTO runs(camera, status, created, config, counts) VALUES (?,?,?,?,?)",
               (cam, "proposed", time.time(), json.dumps(rules.default_config(cam)), json.dumps(k)))

@@ -57,17 +57,22 @@ function usePageState() { useSubscribe(pageVis.listeners); return { visible: !pa
 // fn returns a promise resolving to true when it got fresh data. Runs now and every ms while the page is visible.
 function usePoll(name, fn, ms) {
   const { visible } = usePageState();
-  const started = useRef(false);
+  const prevVis = useRef(visible);
+  const fnRef = useRef(fn);
+  fnRef.current = fn;
   useEffect(() => {
+    const wasHidden = !prevVis.current;
+    prevVis.current = visible;
     if (!visible) return;
-    const resume = started.current;
-    started.current = true;
-    if (resume) { pageVis.resuming.add(name); notifyPage(); }
-    const run = () => Promise.resolve(fn()).then(ok => { if (ok && pageVis.resuming.delete(name)) notifyPage(); });
+    if (wasHidden) { pageVis.resuming.add(name); notifyPage(); }
+    let cancelled = false;
+    const run = () => Promise.resolve(fnRef.current()).then(ok => {
+      if (!cancelled && ok && pageVis.resuming.delete(name)) notifyPage();
+    });
     run();
     const id = setInterval(run, ms);
-    return () => { clearInterval(id); if (pageVis.resuming.delete(name)) notifyPage(); };
-  }, [name, fn, ms, visible]);
+    return () => { cancelled = true; clearInterval(id); if (pageVis.resuming.delete(name)) notifyPage(); };
+  }, [name, ms, visible]);
 }
 
 // The width of an element, kept up to date. Returns [ref callback, width].
@@ -186,7 +191,7 @@ function Nav({ route, onPick }) {
   const open_ = [...o.runs.running, ...o.runs.proposed, ...o.runs.approved];
   const runLab = r => {
     if (r.status === 'proposed') return 'waiting for you';
-    if (r.status === 'approved') return 'waiting for a server';
+    if (r.status === 'approved') return `queued · ${r.device === 'gpu' ? 'GPU' : 'CPU'}`;
     const p = r.progress || {}, L = p.lease;
     if (L && L.state === 'waiting') return 'waiting for GPU';
     return p.epoch ? `epoch ${p.epoch}/${p.epochs} · ${r.device === 'gpu' ? 'GPU' : 'CPU'}` : (p.phase || 'starting');
@@ -545,7 +550,7 @@ function DatasetKpi({ k }) {
   </div>;
 }
 
-function RunCard({ r, st, focus, logOpen, log, act, toggleLog }) {
+function RunCard({ r, st, focus, logOpen, log, act, toggleLog, busy }) {
   const [detOpen, setDetOpen] = useState(!!focus);
   const [label, cls] = STATUS[r.status] || [r.status, ''];
   const k = r.counts || {}, cfg = r.config || {}, res = r.result || {}, p = r.progress || {};
@@ -580,9 +585,9 @@ function RunCard({ r, st, focus, logOpen, log, act, toggleLog }) {
       </div>
     </div>;
     actions = <>
-      <button className="yes" disabled={!gpuOn.length} onClick={() => act(r.id, 'approve', { device: 'gpu' })}>Approve GPU{estG}</button>
-      <button className="yes" onClick={() => act(r.id, 'approve', { device: 'cpu' })}>Approve CPU{estC}</button>
-      <button onClick={() => act(r.id, 'decline')}>Decline</button>
+      <button className="yes" disabled={!gpuOn.length || !!busy} onClick={() => act(r.id, 'approve', { device: 'gpu' })}>{busy === 'approve:gpu' ? 'Approving GPU…' : `Approve GPU${estG}`}</button>
+      <button className="yes" disabled={!!busy} onClick={() => act(r.id, 'approve', { device: 'cpu' })}>{busy === 'approve:cpu' ? 'Approving CPU…' : `Approve CPU${estC}`}</button>
+      <button disabled={!!busy} onClick={() => act(r.id, 'decline')}>{busy === 'decline' ? 'Declining…' : 'Decline'}</button>
     </>;
   } else if (r.status === 'approved') {
     visual = <div className="run-kpis">
@@ -592,7 +597,7 @@ function RunCard({ r, st, focus, logOpen, log, act, toggleLog }) {
         <div className="kpi-sub">{r.estimate && r.estimate[cfg.device || 'cpu'] ? `Est. ${dur(r.estimate[cfg.device || 'cpu'].secs)}` : 'Starts automatically when server is free'}</div>
       </div>
     </div>;
-    actions = <button onClick={() => act(r.id, 'stop')}>Cancel</button>;
+    actions = <button disabled={!!busy} onClick={() => act(r.id, 'stop')}>{busy === 'stop' ? 'Cancelling…' : 'Cancel'}</button>;
   } else if (r.status === 'running') {
     const es = p.epoch_secs || [], per = es.length ? es[es.length - 1] : null, L = p.lease;
     const epPct = p.epoch && p.epochs ? Math.round(100 * p.epoch / p.epochs) : 0;
@@ -614,7 +619,7 @@ function RunCard({ r, st, focus, logOpen, log, act, toggleLog }) {
       </div>
       <DatasetKpi k={k} />
     </div>;
-    actions = <button onClick={() => act(r.id, 'stop')}>Stop</button>;
+    actions = <button disabled={!!busy} onClick={() => act(r.id, 'stop')}>{busy === 'stop' ? 'Stopping…' : 'Stop'}</button>;
   } else if (r.status === 'done') {
     const T = res.test, t = T && T.this, u = T && T.in_use;
     const found = t ? t.found : res.found, withHim = t ? t.with_him : res.with_him;
@@ -641,8 +646,8 @@ function RunCard({ r, st, focus, logOpen, log, act, toggleLog }) {
       <DatasetKpi k={k} />
     </div>;
     actions = r.in_use
-      ? <button onClick={() => act(r.id, 'unuse')}>Stop using</button>
-      : <button className="pri" onClick={() => act(r.id, 'use')}>Use this detector</button>;
+      ? <button disabled={!!busy} onClick={() => act(r.id, 'unuse')}>{busy === 'unuse' ? 'Updating…' : 'Stop using'}</button>
+      : <button className="pri" disabled={!!busy} onClick={() => act(r.id, 'use')}>{busy === 'use' ? 'Applying…' : 'Use this detector'}</button>;
   } else if (r.status === 'failed') {
     visual = <p className="err" style={{ margin: '4px 0' }}>{res.error || 'Failed'}</p>;
   } else if (k.pos !== undefined) {
@@ -704,25 +709,40 @@ function TestDays({ tests }) {
 }
 
 function Training({ focus }) {
-  const { ov, loadOv } = useApp();
+  const { ov, loadOv, syncRuns, runsOwnedRef } = useApp();
   const [st, setSt] = useState(null);
   const [err, setErr] = useState('');
   const [camFilter, setCamFilter] = useState('all');
   const [hideOld, setHideOld] = useState(true);
   const [open, setOpen] = useState(() => new Set(focus ? [focus] : []));
   const [logs, setLogs] = useState({});
+  const [busyRun, setBusyRun] = useState({});
+  const [busyPropose, setBusyPropose] = useState({});
   const openRef = useRef(open);
   openRef.current = open;
+  useEffect(() => {
+    runsOwnedRef.current = true;
+    return () => { runsOwnedRef.current = false; };
+  }, [runsOwnedRef]);
   const load = useCallback(async () => {
     try {
       const d = await api('api/runs');
-      const got = {};
-      for (const id of openRef.current) { try { got[id] = (await api(`api/runs/${id}/log`)).log; } catch (e) { /* keep the last copy */ } }
-      setSt(d); setErr(''); setLogs(l => ({ ...l, ...got }));
+      setSt(d); syncRuns(d.runs); setErr('');
+      const ids = [...openRef.current];
+      if (ids.length) {
+        const got = {};
+        await Promise.all(ids.map(async id => {
+          try { got[id] = (await api(`api/runs/${id}/log`)).log; } catch (e) { /* keep the last copy */ }
+        }));
+        setLogs(l => ({ ...l, ...got }));
+      }
       return true;
     } catch (e) { setErr(e.message); return false; }
-  }, []);
-  usePoll('runs', load, 10000);
+  }, [syncRuns]);
+  const hasActive = st
+    ? st.runs.some(r => r.status === 'approved' || r.status === 'running')
+    : ((ov && ov.runs && ((ov.runs.approved || []).length + (ov.runs.running || []).length)) > 0);
+  usePoll('runs', load, hasActive ? 2500 : 10000);
   async function toggleLog(id) {
     if (open.has(id)) { setOpen(s => { const n = new Set(s); n.delete(id); return n; }); return; }
     setOpen(s => new Set(s).add(id));
@@ -730,11 +750,32 @@ function Training({ focus }) {
   }
   async function act(id, action, body) {
     if (action === 'stop' && !confirm('Stop run ' + id + '? Training so far is thrown away.')) return;
-    try { setSt(await api(`api/runs/${id}/${action}`, body || {})); loadOv(); } catch (e) { toast(e.message); }
+    const key = action === 'approve' && body && body.device ? `approve:${body.device}` : action;
+    setBusyRun(b => ({ ...b, [id]: key }));
+    try {
+      const d = await api(`api/runs/${id}/${action}`, body || {});
+      setSt(d); syncRuns(d.runs);
+      if (action === 'use' || action === 'unuse') loadOv();
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      setBusyRun(b => { const n = { ...b }; delete n[id]; return n; });
+    }
   }
-  async function propose(cam) { try { setSt(await api('api/runs/propose', { cam })); loadOv(); } catch (e) { toast(e.message); } }
+  async function propose(cam) {
+    setBusyPropose(b => ({ ...b, [cam]: true }));
+    try {
+      const d = await api('api/runs/propose', { cam });
+      setSt(d); syncRuns(d.runs);
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      setBusyPropose(b => { const n = { ...b }; delete n[cam]; return n; });
+    }
+  }
 
   const allRuns = st ? (focus ? st.runs.filter(r => r.id === focus) : st.runs) : [];
+  const openCams = new Set((st ? st.runs : []).filter(r => r.status === 'proposed' || r.status === 'approved' || r.status === 'running').map(r => r.camera));
   const hiddenCount = focus ? 0 : allRuns.filter(r => (camFilter === 'all' || r.camera === camFilter) && (r.status === 'declined' || r.status === 'stopped')).length;
   const runs = focus ? allRuns : allRuns.filter(r => (camFilter === 'all' || r.camera === camFilter) && (!hideOld || (r.status !== 'declined' && r.status !== 'stopped')));
   const cams = camsOf(ov);
@@ -747,14 +788,20 @@ function Training({ focus }) {
       </span>
       <div className="row" style={{ gap: 6 }}>
         {hiddenCount > 0 && <button style={{ fontSize: 13 }} onClick={() => setHideOld(v => !v)}>{hideOld ? `Show ${hiddenCount} stopped/declined` : 'Hide stopped/declined'}</button>}
-        {cams.map(c => <button key={c} style={{ fontSize: 13 }} onClick={() => propose(c)}>+ {camName(ov, c)}</button>)}
+        {cams.map(c => {
+          const isBusy = !!busyPropose[c];
+          const hasOpen = openCams.has(c);
+          return <button key={c} style={{ fontSize: 13 }} disabled={isBusy || hasOpen} title={hasOpen ? 'A run for this camera is already open' : ''} onClick={() => propose(c)}>
+            {isBusy ? `Proposing ${camName(ov, c)}…` : `+ ${camName(ov, c)}`}
+          </button>;
+        })}
       </div>
     </div>}
     {!focus && st && st.tests && <TestDays tests={st.tests} />}
     {err && !st ? <div className="card"><p className="err">Couldn't load the runs: {err}</p></div>
       : !st ? <p className="mut">Loading…</p>
       : !runs.length ? <div className="card"><p className="mut">{focus ? 'No such run.' : 'No runs match this filter.'}</p></div>
-      : runs.map(r => <RunCard key={r.id} r={r} st={st} focus={focus} logOpen={open.has(r.id)} log={logs[r.id]} act={act} toggleLog={toggleLog} />)}
+      : runs.map(r => <RunCard key={r.id} r={r} st={st} focus={focus} logOpen={open.has(r.id)} log={logs[r.id]} act={act} toggleLog={toggleLog} busy={busyRun[r.id]} />)}
   </>;
 }
 
@@ -1336,13 +1383,31 @@ function App() {
   const [ov, setOv] = useState(null);
   const [revCounts, setRevCounts] = useState(null);
   const [drawer, setDrawer] = useState(false);
-  const loadOv = useCallback(() => api('api/overview').then(o => { setOv(o); setRevCounts(null); return true; }).catch(() => false), []);
-  usePoll('overview', loadOv, 10000);
+  const runsOwnedRef = useRef(false);
+  const syncRuns = useCallback(runs => {
+    if (!runs) return;
+    const slim = r => ({ id: r.id, camera: r.camera, status: r.status, device: (r.config && r.config.device) || 'cpu', progress: r.progress || null });
+    setOv(o => o ? ({
+      ...o,
+      runs: {
+        proposed: runs.filter(r => r.status === 'proposed').map(slim),
+        approved: runs.filter(r => r.status === 'approved').map(slim),
+        running: runs.filter(r => r.status === 'running').map(slim),
+      },
+    }) : o);
+  }, []);
+  const loadOv = useCallback(() => api('api/overview').then(o => {
+    setOv(prev => (prev && runsOwnedRef.current) ? { ...o, runs: prev.runs } : o);
+    setRevCounts(null);
+    return true;
+  }).catch(() => false), []);
+  const hasActiveRun = !!(ov && ov.runs && ((ov.runs.approved || []).length + (ov.runs.running || []).length) > 0);
+  usePoll('overview', loadOv, (hasActiveRun && route.page !== 'training') ? 3000 : 10000);
   useEffect(() => { if (route.page === 'jobs' && !JOBS[route.arg]) location.replace('#jobs/collect'); }, [route]);
   useEffect(() => setDrawer(false), [route]);
   const lost = useConnectionLost();
   const { resuming } = usePageState();
-  const ctx = useMemo(() => ({ ov, setOv, loadOv, revCounts, setRevCounts }), [ov, loadOv, revCounts]);
+  const ctx = useMemo(() => ({ ov, setOv, loadOv, syncRuns, runsOwnedRef, revCounts, setRevCounts }), [ov, loadOv, syncRuns, revCounts]);
   return (
     <Ctx.Provider value={ctx}>
       <div className={'app' + (drawer ? ' drawer' : '')}>

@@ -181,13 +181,13 @@ class Site:
                 "frame": {"file": fr["file"], "when": when(fr["ts"]), "same_day": start <= fr["ts"] < end} if fr else None,
                 "size": size, "outline": rules.outline(cam, c) if rules.outlined(cam) else None}
 
-    def run_json(self, c, r, revs):
+    def run_json(self, c, r, revs, datasets=None):
         d = dict(r); d.pop("items", None)
         for k in ("config", "counts", "result", "progress"):
             d[k] = json.loads(d[k]) if d[k] else None
         d["camName"] = cam_name(d["camera"])
         if d["status"] == "proposed":
-            d["counts"] = rules.dataset(self.F.frames, revs, d["camera"])[1]
+            d["counts"] = datasets[d["camera"]] if datasets and d["camera"] in datasets else rules.dataset(self.F.frames, revs, d["camera"])[1]
         if d["status"] in ("proposed", "approved"):
             d["estimate"] = servers.estimate(c, d, d["config"], d["counts"])
         m = db.kv_get(f"model:{d['camera']}", None, c)
@@ -199,13 +199,13 @@ class Site:
     def runs_state(self):
         self.F.refresh(); c = db.connect(); revs = rules.reviews(c)
         ss = servers.servers(c)
+        datasets = {cam: rules.dataset(self.F.frames, revs, cam, c)[1] for cam in config.cameras()}
         tests = {}
-        for cam in config.cameras():
-            k = rules.dataset(self.F.frames, revs, cam, c)[1]
+        for cam, k in datasets.items():
             tests[cam] = {"camName": cam_name(cam), **{x: k[x] for x in (
                 "split", "test_days", "test_fixed", "test_since_run", "test", "test_pos", "test_neg", "test_night_pos", "test_night_neg",
                 "test_spots", "spots", "test_events", "test_in_use_trained", "test_in_use", "test_snaps_unused", "in_use_run")}}
-        return {"runs": [self.run_json(c, r, revs) for r in c.execute("SELECT * FROM runs ORDER BY id DESC LIMIT 50")],
+        return {"runs": [self.run_json(c, r, revs, datasets) for r in c.execute("SELECT * FROM runs ORDER BY id DESC LIMIT 50")],
                 "servers": [{"name": s["name"], "online": s["online"], "gpus": len((s["info"] or {}).get("gpus") or [])} for s in ss],
                 "tests": tests}
 
