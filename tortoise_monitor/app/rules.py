@@ -354,8 +354,8 @@ def _coverage_counts(frames, revs):
         lab, box, _ = final(x, rev)
         lb = light_bucket(x["ts"], x["cam"])
         if lab == "pos" and box:
-            gx, gy = cov_cell(x, box)
-            pos_counts[(x["cam"], gx, gy, lb)] += 1
+            for gx, gy in cov_cells(x, box):
+                pos_counts[(x["cam"], gx, gy, lb)] += 1
         elif lab == "neg":
             neg_counts[(x["cam"], lb)] += 1
     return pos_counts, neg_counts
@@ -410,8 +410,7 @@ def asked(frames, revs=None):
             if MODEL_SHOW <= m < SURE:
                 reason = "uncertain_box"
             elif m >= MODEL_SHOW and x.get("mbox"):
-                gx, gy = cov_cell(x, x["mbox"])
-                if pos_counts[(x["cam"], gx, gy, lb)] < COV_TARGET_POS:
+                if any(pos_counts[(x["cam"], gx, gy, lb)] < COV_TARGET_POS for gx, gy in cov_cells(x, x["mbox"])):
                     reason = "coverage_gap"
             elif m < MODEL_SHOW:
                 if x["label"] == "ask" and x["info"] == "thermal_review":
@@ -460,6 +459,32 @@ def cov_cell(x, box, grid=COV_GRID):
     return gx, gy
 
 
+def cov_cells(x, box, grid=COV_GRID, min_frac=0.25):
+    """All (gx, gy) cells covered by `box`: always includes the center cell plus
+    any cell where `box` overlaps at least `min_frac` of that cell's area."""
+    cols, rows = grid
+    W, H = max(1, x["size"][0]), max(1, x["size"][1])
+    bx1, by1 = max(0.0, box[0] / W), max(0.0, box[1] / H)
+    bx2, by2 = min(1.0, box[2] / W), min(1.0, box[3] / H)
+    cell_area = (1.0 / cols) * (1.0 / rows)
+    out = {cov_cell(x, box, grid)}
+    gx0 = max(0, int(bx1 * cols))
+    gx1 = min(cols - 1, int(bx2 * cols))
+    gy0 = max(0, int(by1 * rows))
+    gy1 = min(rows - 1, int(by2 * rows))
+    for gy in range(gy0, gy1 + 1):
+        cy1, cy2 = gy / rows, (gy + 1) / rows
+        iy = max(0.0, min(by2, cy2) - max(by1, cy1))
+        if iy <= 0.0:
+            continue
+        for gx in range(gx0, gx1 + 1):
+            cx1, cx2 = gx / cols, (gx + 1) / cols
+            ix = max(0.0, min(bx2, cx2) - max(bx1, cx1))
+            if ix * iy >= min_frac * cell_area:
+                out.add((gx, gy))
+    return out
+
+
 def aspect_bucket(box):
     """Coarse pose/orientation proxy from bounding box aspect ratio."""
     w = max(1.0, box[2] - box[0])
@@ -498,12 +523,12 @@ def coverage_grid(frames, revs, cam, c=None):
         lb = light_bucket(x["ts"], cam)
         if lab == "pos" and box:
             total_pos += 1
-            gx, gy = cov_cell(x, box)
-            cell = cells[gy * cols + gx]
-            cell["count"] += 1
-            cell["by_light"][lb] = cell["by_light"].get(lb, 0) + 1
             ab = aspect_bucket(box)
-            cell["by_aspect"][ab] = cell["by_aspect"].get(ab, 0) + 1
+            for gx, gy in cov_cells(x, box):
+                cell = cells[gy * cols + gx]
+                cell["count"] += 1
+                cell["by_light"][lb] = cell["by_light"].get(lb, 0) + 1
+                cell["by_aspect"][ab] = cell["by_aspect"].get(ab, 0) + 1
         elif lab == "neg":
             total_neg += 1
             neg_by_light[lb] = neg_by_light.get(lb, 0) + 1
@@ -536,8 +561,7 @@ def queue(frames, revs, cam=None):
         lb = light_bucket(x["ts"], x["cam"])
         box = x.get("mbox") or x.get("obox")
         if box:
-            gx, gy = cov_cell(x, box)
-            rarity = pos_counts[(x["cam"], gx, gy, lb)]
+            rarity = min(pos_counts[(x["cam"], gx, gy, lb)] for gx, gy in cov_cells(x, box))
         else:
             rarity = neg_counts[(x["cam"], lb)]
         return (is_result, is_urgent, rarity, -x["ts"])
