@@ -358,14 +358,36 @@ def run_action(F, rid, action, body):
                 # the test days are fixed from now on: no later run trains on them
                 db.kv_set(f"testdays:{r['camera']}", {"days": k["test_days"], "run": rid, "since": now}, c)
                 k["test_fixed"], k["test_since_run"] = True, rid
-            payload = {"run": rid, "camera": r["camera"], "config": cfg,
-                       "items": [{"file": x["file"], "box": b, "split": s, "w": x["size"][0], "h": x["size"][1]} for x, b, s in items]}
+            anns = rules.annotations(c)
+            cam_cls = rules.classes(r["camera"])
+            extra_stats = k.get("extra_classes") or {}
+            active_cls = [cam_cls[0]] + [cn for cn in cam_cls[1:] if (extra_stats.get(cn) or {}).get("pos", 0) >= 10]
+            cfg["classes"] = active_cls
+            def _item_extra(x):
+                if len(active_cls) <= 1:
+                    return None
+                fa = anns.get(x["file"]) or {}
+                W, H = x["size"]
+                out_e = {}
+                for cn in active_cls[1:]:
+                    if cn in fa:
+                        ab = json.loads(fa[cn]["box"]) if fa[cn]["box"] else None
+                        if ab:
+                            ab = [max(0, min(W, ab[0])), max(0, min(H, ab[1])), max(0, min(W, ab[2])), max(0, min(H, ab[3]))]
+                        out_e[cn] = ab
+                return out_e
+            payload = {"run": rid, "camera": r["camera"], "config": cfg, "classes": active_cls,
+                       "items": [{"file": x["file"], "box": b, "split": s, "w": x["size"][0], "h": x["size"][1],
+                                  **({"extra": ex} if (ex := _item_extra(x)) is not None else {})}
+                                 for x, b, s in items]}
             # the detector in use is scored on the same test frames, by the same code
             from .detection import model_files
             m = db.kv_get(f"model:{r['camera']}", None, c)
             if m and os.path.exists(model_files(m["run"])["xml"]):
                 ur = c.execute("SELECT config FROM runs WHERE id=?", (m["run"],)).fetchone()
-                payload["in_use"] = {"run": m["run"], "imgsz": int(m.get("imgsz") or json.loads(ur["config"] if ur else "{}").get("imgsz") or cfg["imgsz"]),
+                ucfg = json.loads(ur["config"]) if ur and ur["config"] else {}
+                payload["in_use"] = {"run": m["run"], "imgsz": int(m.get("imgsz") or ucfg.get("imgsz") or cfg["imgsz"]),
+                                     "classes": m.get("classes") or ucfg.get("classes") or ["tortoise"],
                                      "trained_on_test": k["test_in_use_trained"]}
             c.execute("UPDATE runs SET status='approved', decided=?, counts=?, config=?, items=? WHERE id=?",
                       (now, json.dumps(k), json.dumps(cfg), json.dumps([x["file"] for x, _, s in items if s != "test"]), rid))
@@ -378,7 +400,7 @@ def run_action(F, rid, action, body):
         from .detection import model_files
         if r["status"] != "done" or not os.path.exists(model_files(rid)["xml"]):
             raise ValueError("only a finished run with its model can be used")
-        db.kv_set(f"model:{r['camera']}", {"run": rid, "imgsz": cfg["imgsz"], "since": now}, c)
+        db.kv_set(f"model:{r['camera']}", {"run": rid, "imgsz": cfg["imgsz"], "classes": cfg.get("classes") or ["tortoise"], "since": now}, c)
     elif action == "unuse":
         m = db.kv_get(f"model:{r['camera']}", None, c)
         if m and m["run"] == rid:

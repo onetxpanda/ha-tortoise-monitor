@@ -132,7 +132,8 @@ class CamLoop(threading.Thread):
             t = time.time(); out = (gpu or cpu)(x); dets = D.decode(out, lb); self.ms = (time.time() - t) * 1000
             self.device = f"GPU {card}" if gpu else "CPU"; self.last = ts
             body = {"camera": self.cam["name"], "ts": ts, "run": self.cam["run"], "dets": dets, "size": [w, h], "device": self.device, "ms": round(self.ms, 1)}
-            if dets and dets[0][0] >= 0.5 and ts - last_jpeg >= JPEG_EVERY_S:
+            tort_top = next((d for d in dets if (d[2] if len(d) > 2 else 0) == 0), None)
+            if tort_top and tort_top[0] >= 0.5 and ts - last_jpeg >= JPEG_EVERY_S:
                 from PIL import Image
                 b = io.BytesIO(); Image.fromarray(rgb).save(b, "JPEG", quality=80)
                 body["jpeg"] = base64.b64encode(b.getvalue()).decode(); last_jpeg = ts

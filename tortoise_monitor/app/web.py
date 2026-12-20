@@ -15,10 +15,17 @@ def when(ts):
     return rules.local(ts).strftime("%a %d %b %H:%M")
 
 
-def item_json(x, revs):
+def item_json(x, revs, anns=None, cls_filter=None, pool_cand=None):
     r = revs.get(x["file"])
+    fa = (anns or {}).get(x["file"]) or {}
+    ann_out = {k: {"box": json.loads(v["box"]) if v["box"] else None, "source": v["source"]} for k, v in fa.items()}
+    ep = dict(x.get("extra_preds") or {})
+    if pool_cand and "pool" not in ep:
+        ep["pool"] = pool_cand
     return {"file": x["file"], "cam": x["cam"], "camName": cam_name(x["cam"]), "ts": x["ts"], "when": when(x["ts"]),
-            "size": x["size"], "cands": x["cands"], "hint": x.get("hint"), "why": rules.why(x),
+            "size": x["size"], "cands": x["cands"], "hint": x.get("hint"),
+            "why": ("Verify soaking pool box (tortoise label is preserved untouched)" if cls_filter == "pool" else rules.why(x)),
+            "classes": rules.classes(x["cam"]), "extra_preds": ep, "annotations": ann_out,
             "review": {"verdict": r["verdict"], "box": json.loads(r["box"]) if r["box"] else None} if r else None}
 
 
@@ -95,9 +102,30 @@ class Site:
             raise ValueError("unknown frame")
         return os.path.join(config.FRAMES, r["file"])
 
-    def review_state(self, cam, first=None):
+    def review_state(self, cam, first=None, cls_filter=None):
         F = self.F; F.refresh()
-        c = db.connect(); revs = rules.reviews(c)
+        c = db.connect(); revs = rules.reviews(c); anns = rules.annotations(c)
+        if cls_filter and cam:
+            # Extra-class verification queue (e.g. cls=pool on yard_camera): never modifies tortoise reviews
+            q = [x for x in F.frames.values()
+                 if x["cam"] == cam and not x["snap"] and x["file"] in revs
+                 and revs[x["file"]]["verdict"] in ("tortoise", "none")
+                 and cls_filter not in (anns.get(x["file"]) or {})]
+            q.sort(key=lambda x: -x["ts"])
+            item = F.frames.get(first) if first else (q[0] if q else None)
+            after = next((x["file"] for x in q if item is None or x["file"] != item["file"]), None)
+            pool_cand = None
+            if item and cls_filter == "pool":
+                # Check if prelabeler saved a weak candidate for this frame
+                pr = c.execute("SELECT dets FROM preds WHERE file=? ORDER BY at DESC LIMIT 1", (item["file"],)).fetchone()
+                if pr:
+                    for d in json.loads(pr["dets"]):
+                        if len(d) > 2 and d[2] == 1:
+                            pool_cand = [d[0], d[1]]; break
+            cov = rules._coverage_counts(F.frames, revs)
+            keep = rules.asked(F.frames, revs, cov=cov)
+            return {"counts": rules.counts(F.frames, revs, keep=keep), "remaining": len(q), "cls": cls_filter,
+                    "item": item_json(item, revs, anns, cls_filter=cls_filter, pool_cand=pool_cand) if item else None, "after": after}
         cov = rules._coverage_counts(F.frames, revs)
         keep = rules.asked(F.frames, revs, cov=cov)
         q = rules.queue(F.frames, revs, cam or None, keep=keep, cov=cov)
@@ -106,7 +134,8 @@ class Site:
         if item is not None:
             rest = [x for x in q if x["file"] != item["file"]]
             after = rest[0]["file"] if rest else None
-        return {"counts": rules.counts(F.frames, revs, keep=keep), "remaining": len(q), "item": item_json(item, revs) if item else None, "after": after}
+        return {"counts": rules.counts(F.frames, revs, keep=keep), "remaining": len(q), "cls": None,
+                "item": item_json(item, revs, anns) if item else None, "after": after}
 
     def outline_state(self, cam):
         if not rules.outlined(cam):
@@ -348,17 +377,20 @@ class Site:
                 "unusable": self.detection.status()["cameras"].get(cam, {}).get("unusable"),
                 "has_snapshot": has_snap, "snapshot_can_train": snap_can_train}
 
-    def dataset_state(self, cam, source="all", label="all", sort="newest", page=1, limit=48):
+    def dataset_state(self, cam, source="all", label="all", sort="newest", page=1, limit=48, pool_filter="all"):
         if cam not in config.cameras():
             raise ValueError("unknown camera")
         self.F.refresh()
         c = db.connect()
         revs = rules.reviews(c)
+        anns = rules.annotations(c)
         ctx = rules.context(revs, self.F.frames)
         limit = max(12, min(100, int(limit or 48)))
         page = max(1, int(page or 1))
         rows = []
         counts = {"training": 0, "pos": 0, "neg": 0, "skip": 0, "uncertain": 0, "human": 0, "auto": 0}
+        pool_counts = {"pos": 0, "neg": 0, "you": 0, "prelabel": 0, "missing": 0}
+        has_pool_cls = "pool" in rules.classes(cam)[1:]
         for x in self.F.frames.values():
             if x["cam"] != cam:
                 continue
@@ -367,6 +399,8 @@ class Site:
             if lab == "unused":
                 continue
             human = rev is not None
+            fa = anns.get(x["file"]) or {}
+            pa = fa.get("pool")
             if lab in ("pos", "neg"):
                 counts["training"] += 1
                 counts[lab] += 1
@@ -374,6 +408,12 @@ class Site:
                     counts["human"] += 1
                 else:
                     counts["auto"] += 1
+                if has_pool_cls:
+                    if not pa:
+                        pool_counts["missing"] += 1
+                    else:
+                        pool_counts["pos" if pa["box"] else "neg"] += 1
+                        pool_counts["you" if pa["source"] == "you" else "prelabel"] += 1
             elif lab in ("skip", "uncertain"):
                 counts[lab] += 1
             if label == "all":
@@ -385,14 +425,24 @@ class Site:
                 continue
             if source == "auto" and human:
                 continue
-            rows.append((x, lab, box, src, human))
+            if has_pool_cls and pool_filter != "all":
+                if pool_filter == "missing" and pa is not None:
+                    continue
+                if pool_filter == "prelabel" and (not pa or pa["source"] != "prelabel"):
+                    continue
+                if pool_filter == "you" and (not pa or pa["source"] != "you"):
+                    continue
+                if pool_filter == "none" and (not pa or pa["box"] is not None):
+                    continue
+            rows.append((x, lab, box, src, human, fa))
         rows.sort(key=lambda r: r[0]["ts"], reverse=(sort != "oldest"))
         total = len(rows)
         pages = max(1, (total + limit - 1) // limit)
         page = min(page, pages)
         start = (page - 1) * limit
         items = []
-        for x, lab, box, src, human in rows[start:start + limit]:
+        for x, lab, box, src, human, fa in rows[start:start + limit]:
+            ann_out = {k: {"box": json.loads(v["box"]) if v["box"] else None, "source": v["source"]} for k, v in fa.items()}
             items.append({
                 "file": x["file"],
                 "ts": x["ts"],
@@ -400,6 +450,7 @@ class Site:
                 "size": x["size"],
                 "label": lab,
                 "box": box,
+                "annotations": ann_out,
                 "source": src or ("you" if human else "auto"),
                 "human": human,
                 "score": round(x["m"], 2) if x["m"] is not None else round(x["s"], 2),
@@ -407,14 +458,17 @@ class Site:
         return {
             "cam": cam,
             "camName": cam_name(cam),
+            "classes": rules.classes(cam),
             "source": source,
             "label": label,
+            "pool": pool_filter,
             "sort": sort,
             "page": page,
             "pages": pages,
             "limit": limit,
             "total": total,
             "counts": counts,
+            "pool_counts": pool_counts if has_pool_cls else None,
             "coverage": rules.coverage_grid(self.F.frames, revs, cam, c),
             "items": items,
         }
@@ -477,10 +531,11 @@ class Site:
                 return h.send(200, f.read(), "image/jpeg")
         routes = {
             "/api/overview": lambda: self.overview(),
-            "/api/review": lambda: self.review_state(q.get("cam"), q.get("first")),
+            "/api/review": lambda: self.review_state(q.get("cam"), q.get("first"), q.get("cls")),
             "/api/dataset": lambda: self.dataset_state(
                 q["cam"], q.get("source", "all"), q.get("label", "all"),
                 q.get("sort", "newest"), int(q.get("page", "1")), int(q.get("limit", "48")),
+                q.get("pool", "all"),
             ),
             "/api/outline": lambda: self.outline_state(q["cam"]),
             "/api/runs": lambda: self.runs_state(),
@@ -515,30 +570,62 @@ class Site:
     # ---------------- POST ----------------
     def post(self, h, p, body):
         F = self.F
+        if p == "/api/prelabel/pool":
+            res = passes.prelabel_pool(body.get("cam") or "yard_camera", self.log)
+            return h.send(200, res)
         if p == "/api/review":
             F.refresh()
             x = F.frames.get(body.get("file"))
             if not x:
                 raise ValueError("unknown frame")
-            verdict = body.get("verdict"); shown = [cd[1] for cd in x["cands"] if cd[0] >= rules.NEG]; box = None
-            if verdict == "tortoise":
-                b = [float(v) for v in body["box"]]; W, H = x["size"]
+            W, H = x["size"]
+            def _clamp_box(raw):
+                b = [float(v) for v in raw]
                 b = [max(0, min(W, min(b[0], b[2]))), max(0, min(H, min(b[1], b[3]))), max(0, min(W, max(b[0], b[2]))), max(0, min(H, max(b[1], b[3])))]
                 if b[2] - b[0] < 4 or b[3] - b[1] < 4:
                     raise ValueError("box too small")
-                box = [round(v) for v in b]; rejected = [s for s in shown if rules.iou(s, box) < 0.3]
+                return [round(v) for v in b]
+            cls_only = body.get("cls")
+            c = db.connect()
+            if cls_only:
+                verdict = body.get("verdict")
+                if verdict == "tortoise":
+                    abox = _clamp_box(body["box"])
+                    c.execute("INSERT OR REPLACE INTO annotations VALUES (?,?,?,?,?)", (x["file"], cls_only, json.dumps(abox), "you", time.time()))
+                elif verdict == "none":
+                    c.execute("INSERT OR REPLACE INTO annotations VALUES (?,?,?,?,?)", (x["file"], cls_only, None, "you", time.time()))
+                elif verdict != "skip":
+                    raise ValueError("bad verdict")
+                c.commit()
+                return h.send(200, self.review_state(body.get("cam"), cls_filter=cls_only))
+            verdict = body.get("verdict"); shown = [cd[1] for cd in x["cands"] if cd[0] >= rules.NEG]; box = None
+            if verdict == "tortoise":
+                box = _clamp_box(body["box"]); rejected = [s for s in shown if rules.iou(s, box) < 0.3]
             elif verdict == "none":
                 rejected = shown
             elif verdict == "skip":
                 rejected = []
             else:
                 raise ValueError("bad verdict")
-            c = db.connect()
             c.execute("INSERT OR REPLACE INTO reviews VALUES (?,?,?,?,?)", (x["file"], verdict, json.dumps(box) if box else None, json.dumps(rejected), time.time()))
+            extra = body.get("extra")
+            if isinstance(extra, dict):
+                now_ts = time.time()
+                for cname, raw_b in extra.items():
+                    if cname in rules.classes(x["cam"])[1:]:
+                        eb = _clamp_box(raw_b) if raw_b else None
+                        c.execute("INSERT OR REPLACE INTO annotations VALUES (?,?,?,?,?)", (x["file"], cname, json.dumps(eb) if eb else None, "you", now_ts))
             c.commit()
             return h.send(200, self.review_state(body.get("cam")))
         if p == "/api/undo":
-            c = db.connect(); cam = body.get("cam")
+            c = db.connect(); cam = body.get("cam"); cls_only = body.get("cls")
+            if cls_only:
+                for r in c.execute("SELECT file FROM annotations WHERE cls=? AND source='you' ORDER BY at DESC", (cls_only,)).fetchall():
+                    x = F.frames.get(r["file"])
+                    if x and (not cam or x["cam"] == cam):
+                        c.execute("DELETE FROM annotations WHERE file=? AND cls=?", (r["file"], cls_only)); c.commit()
+                        return h.send(200, self.review_state(cam, first=r["file"], cls_filter=cls_only))
+                return h.send(200, self.review_state(cam, cls_filter=cls_only))
             for r in c.execute("SELECT file FROM reviews ORDER BY at DESC").fetchall():
                 x = F.frames.get(r["file"])
                 if x and (not cam or x["cam"] == cam):

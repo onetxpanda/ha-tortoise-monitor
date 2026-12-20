@@ -36,16 +36,19 @@ def iou(a, b):
     return ix / u if u > 0 else 0.0
 
 
-def score(xml, imgsz, tests, cache):
+def score(xml, imgsz, tests, cache, classes=None):
     """One detector on the test frames, through tmdetect's OpenVINO path (the
     same letterbox, preprocessing and decoding as live detection)."""
+    classes = classes or ["tortoise"]
     det = D.OpenVinoDetector(xml, "CPU", "rgb")
     out = {"with_him": 0, "found": 0, "without_him": 0, "false_alarms": 0, "missed": [], "false": []}
+    extra_out = {cn: {"with_obj": 0, "found": 0, "without_obj": 0, "false_alarms": 0, "missed": [], "false": []} for cn in classes[1:]}
     for i in tests:
         lb = D.Letterbox(imgsz, i["w"], i["h"])
         rgb, _ = D.load_rgb(os.path.join(cache, i["file"]), lb.sw, lb.sh)
         dets = D.decode(det(lb.pad_rgb(rgb)), lb)
-        top = dets[0] if dets else None            # best first
+        d0 = [d for d in dets if (d[2] if len(d) > 2 else 0) == 0]
+        top = d0[0] if d0 else None            # best first (class 0)
         hit = top is not None and top[0] >= CONF
         if i["box"]:
             out["with_him"] += 1
@@ -57,6 +60,26 @@ def score(xml, imgsz, tests, cache):
             out["without_him"] += 1
             if hit:
                 out["false_alarms"] += 1; out["false"].append(i["file"])
+        extra = i.get("extra") or {}
+        for ci, cn in enumerate(classes[1:], 1):
+            if cn not in extra:
+                continue
+            dc = [d for d in dets if len(d) > 2 and d[2] == ci]
+            ctop = dc[0] if dc else None
+            chit = ctop is not None and ctop[0] >= CONF
+            eo = extra_out[cn]
+            if extra[cn]:
+                eo["with_obj"] += 1
+                if chit and iou(ctop[1], extra[cn]) >= HIT_IOU:
+                    eo["found"] += 1
+                else:
+                    eo["missed"].append(i["file"])
+            else:
+                eo["without_obj"] += 1
+                if chit:
+                    eo["false_alarms"] += 1; eo["false"].append(i["file"])
+    if extra_out:
+        out["extra"] = extra_out
     return out
 
 
@@ -104,21 +127,30 @@ def main():
             for k in ("images", "labels"):
                 os.makedirs(f"{data}/{k}/{split}", exist_ok=True)
         train = [i for i in items if i["split"] != "test"]
+        classes = p.get("classes") or ["tortoise"]
         # ultralytics insists on validating once at the end; it gets a few training
         # frames for that, and its numbers are not used
         def link(split, i):
             name = os.path.splitext(os.path.basename(i["file"]))[0]
             os.symlink(os.path.join(cache, i["file"]), f"{data}/images/{split}/{name}.jpg")
             with open(f"{data}/labels/{split}/{name}.txt", "w") as o:
+                W, H = i["w"], i["h"]
                 if i["box"]:
-                    x0, y0, x1, y1 = i["box"]; W, H = i["w"], i["h"]
+                    x0, y0, x1, y1 = i["box"]
                     o.write(f"0 {(x0 + x1) / 2 / W:.6f} {(y0 + y1) / 2 / H:.6f} {(x1 - x0) / W:.6f} {(y1 - y0) / H:.6f}\n")
+                extra = i.get("extra") or {}
+                for ci, cn in enumerate(classes[1:], 1):
+                    eb = extra.get(cn)
+                    if eb:
+                        x0, y0, x1, y1 = eb
+                        o.write(f"{ci} {(x0 + x1) / 2 / W:.6f} {(y0 + y1) / 2 / H:.6f} {(x1 - x0) / W:.6f} {(y1 - y0) / H:.6f}\n")
         for i in train:
             link("train", i)
         for i in train[::max(1, len(train) // 16)][:16]:
             link("check", i)
+        names_yaml = "\n".join(f"  {ci}: {cn}" for ci, cn in enumerate(classes))
         with open(f"{data}/data.yaml", "w") as o:
-            o.write(f"path: {data}\ntrain: images/train\nval: images/check\nnames:\n  0: tortoise\n")
+            o.write(f"path: {data}\ntrain: images/train\nval: images/check\nnames:\n{names_yaml}\n")
         n_train = len(train)
 
         from ultralytics import YOLO, settings
@@ -202,14 +234,14 @@ def main():
             prog(phase=f"scoring on {len(tests)} test frames")
             test = {"frames": len(tests)}
             try:
-                test["this"] = score(xml, cfg["imgsz"], tests, cache)
+                test["this"] = score(xml, cfg["imgsz"], tests, cache, classes=classes)
                 u = p.get("in_use")
                 if u:
                     d = os.path.join(out, "in_use"); os.makedirs(d, exist_ok=True)
                     for name in ("model.xml", "model.bin"):
                         with open(os.path.join(d, name), "wb") as f:
                             f.write(client.get(f"/api/server/model/{u['run']}/{name}", timeout=300))
-                    test["in_use"] = dict(score(os.path.join(d, "model.xml"), u["imgsz"], tests, cache),
+                    test["in_use"] = dict(score(os.path.join(d, "model.xml"), u["imgsz"], tests, cache, classes=u.get("classes") or ["tortoise"]),
                                           run=u["run"], trained_on_test=u.get("trained_on_test", 0))
                 t, w = test["this"], test.get("in_use")
                 log(f"test: this run found {t['found']} of {t['with_him']}, false alarms {t['false_alarms']} of {t['without_him']}"

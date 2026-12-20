@@ -76,6 +76,16 @@ def role(cam):
     return config.cameras().get(cam, {}).get("role", "yard")
 
 
+def classes(cam):
+    """Ordered object classes for a camera (class 0 is always the primary target)."""
+    r = role(cam)
+    if r == "yard":
+        return ["tortoise", "pool"]
+    if r == "pool":
+        return ["pool"]
+    return ["tortoise"]
+
+
 def outlined(cam):
     return role(cam) == "yard"     # only the yard has an outline: the pen walls
 
@@ -246,11 +256,19 @@ def build(c):
         obox = cands[0][1] if cands else None
         s = cands[0][0] if cands else 0.0
         m = mbox = None
+        extra_preds = {}
         if f in pred:
-            d = max(pred[f], key=lambda d: d[0], default=None)
+            cam_cls = classes(r["camera"])
+            tort_p = [d for d in pred[f] if (d[2] if len(d) > 2 else 0) == 0]
+            d = max(tort_p, key=lambda d: d[0], default=None)
             m, mbox = (d[0], d[1]) if d else (0.0, None)
             if d and m >= MODEL_SHOW and all(iou(mbox, x[1]) < 0.5 for x in cands):
                 cands.append([m, mbox, "detector"])
+            for ci, cname in enumerate(cam_cls[1:], 1):
+                cp = [dd for dd in pred[f] if len(dd) > 2 and dd[2] == ci]
+                cd = max(cp, key=lambda dd: dd[0], default=None)
+                if cd:
+                    extra_preds[cname] = [cd[0], cd[1]]
         cands.sort(key=lambda x: -x[0])
         snap = r["source"] == "event_snapshot"
         check = None
@@ -259,7 +277,7 @@ def build(c):
         elif f in at_check:
             check = nearest_check(tss, chk, r["ts"], CHECK_NEAR)
         x = {"file": f, "cam": r["camera"], "ts": r["ts"], "snap": snap, "result": r["source"] == "result", "size": [r["w"], r["h"]],
-             "cands": cands[:4], "s": s, "obox": obox, "m": m, "mbox": mbox, "check": check,
+             "cands": cands[:4], "s": s, "obox": obox, "m": m, "mbox": mbox, "extra_preds": extra_preds, "check": check,
              "event": r["event_id"] if r["source"] in ("event", "event_snapshot") else None, "flabel": r["frigate_label"]}
         if r["camera"] in thermals:
             x["house_seen"] = (True if seen(house_det, r["ts"]) else False if answered_house(r["ts"]) else None)
@@ -345,6 +363,14 @@ def why(x):
 # ---------------- review, counts, training sets ----------------
 def reviews(c):
     return {r["file"]: dict(r) for r in c.execute("SELECT * FROM reviews")}
+
+
+def annotations(c):
+    """Per-file extra-class annotations: {file: {cls: {file, cls, box, source, at}}}."""
+    out = {}
+    for r in c.execute("SELECT * FROM annotations"):
+        out.setdefault(r["file"], {})[r["cls"]] = dict(r)
+    return out
 
 
 def context(revs, frames):
@@ -874,9 +900,29 @@ def dataset(frames, revs, cam, c=None):
     items = [(x, b, "train") for x, b, _, _ in train_pos] + [(x, None, "train") for x, _, _, _ in negs] + \
             [(x, b, "test") for x, b, _, _ in tpos] + [(x, None, "test") for x, _, _, _ in tneg]
     nights = [night(x["ts"]) for x, *_ in tpos], [night(x["ts"]) for x, *_ in tneg]
+    anns = annotations(c)
+    cam_cls = classes(cam)
+    extra_stats = {}
+    for cname in cam_cls[1:]:
+        epos = eneg = epre = eyou = emiss = 0
+        for x, _, _ in items:
+            a = (anns.get(x["file"]) or {}).get(cname)
+            if not a:
+                emiss += 1
+            else:
+                if a["box"]:
+                    epos += 1
+                else:
+                    eneg += 1
+                if a["source"] == "you":
+                    eyou += 1
+                else:
+                    epre += 1
+        extra_stats[cname] = {"pos": epos, "neg": eneg, "you": eyou, "prelabel": epre, "missing": emiss}
     k = {"pos": len(train_pos), "pos_all": n_pos_all, "pos_you": sum(1 for p in train_pos if p[2] == "you"),
          "neg": len(negs), "neg_all": n_neg_all, "neg_you": sum(1 for n in negs if n[2] == "you"),
          "neg_event": sum(1 for n in negs if n[2] == "event"),
+         "classes": cam_cls, "extra_classes": extra_stats,
          "in_use_run": run_in_use, "from_in_use": sum(1 for p in train_pos if p[3]) + sum(1 for n in negs if n[3]),
          "new": sum(1 for p in train_pos if not p[3]) + sum(1 for n in negs if not n[3]), "known": known, "waiting": waiting,
          "left_out": sum(1 for x in frames.values() if x["cam"] == cam and x["label"] == "ask" and x["file"] not in revs),
@@ -906,6 +952,7 @@ def protected_files(c):
     """Frames that must never be deleted: everything you answered, and every
     frame a training run used."""
     keep = {r["file"] for r in c.execute("SELECT file FROM reviews")}
+    keep.update(r["file"] for r in c.execute("SELECT file FROM annotations"))
     for r in c.execute("SELECT items FROM runs WHERE items IS NOT NULL"):
         keep.update(json.loads(r["items"]))
     return keep

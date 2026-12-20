@@ -253,9 +253,11 @@ function zoomBox(size, b) {
 }
 const norm = (a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])].map(Math.round);
 
-function Marks({ it, sel, drawn, fs }) {
+function Marks({ it, sel, drawn, fs, poolBox, refBox }) {
   const lab = (c, i) => <text x={c[1][0]} y={c[1][1] - 4} fontSize={fs}>{`${i + 1} · ${c[0].toFixed(2)} ${c[2]}`}</text>;
   return <>
+    {refBox && <rect {...R(refBox)} fill="none" stroke="#4ade80" strokeOpacity="0.45" strokeWidth="2" strokeDasharray="6 4" />}
+    {poolBox && <rect {...R(poolBox)} fill="rgba(0,212,255,0.10)" stroke="#00d4ff" strokeWidth="2.5" />}
     {it.hint && !it.cands.length && <><rect className="hint" {...R(it.hint)} /><text x={it.hint[0]} y={it.hint[1] - 4} fontSize={fs}>nearby frame</text></>}
     {it.cands.map((c, i) => i === sel ? null : <g key={i}><rect className="alt" {...R(c[1])} />{lab(c, i)}</g>)}
     {sel >= 0 && it.cands[sel] && <g><rect className="sel" {...R(it.cands[sel][1])} />{lab(it.cands[sel], sel)}</g>}
@@ -263,12 +265,15 @@ function Marks({ it, sel, drawn, fs }) {
   </>;
 }
 
-function Review({ cam, first }) {
+function Review({ cam, first, cls }) {
   const { ov, revCounts, setRevCounts } = useApp();
   const [st, setSt] = useState(null);
   const [err, setErr] = useState('');
   const [sel, setSel] = useState(-1);
   const [drawn, setDrawn] = useState(null);
+  const [poolBox, setPoolBox] = useState(null);
+  const [poolTouched, setPoolTouched] = useState(false);
+  const [drawCls, setDrawCls] = useState('tortoise');
   const [zoom, setZoom] = useState(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState('');
@@ -276,19 +281,34 @@ function Review({ cam, first }) {
   const [zoomRef, zw] = useWidth();
   const imgRef = useRef(null), zimgRef = useRef(null), gest = useRef(null), busyRef = useRef(false);
   const it = st && st.item;
+  const isClsOnly = !!cls;
 
   const show = useCallback(d => {
     setSt(d); setErr(''); setRevCounts(d.counts); setMsg('');
     const x = d.item;
-    if (!x) { setZoom(null); return; }
-    const dr = x.review && x.review.box ? x.review.box : null;
-    const s = dr ? -1 : (x.cands.length ? 0 : -1);
-    setDrawn(dr); setSel(s);
-    const target = dr || (s >= 0 ? x.cands[s][1] : null) || x.hint;
-    setZoom(target ? zoomBox(x.size, target) : null);
+    if (!x) { setZoom(null); setPoolBox(null); setPoolTouched(false); return; }
+    if (cls) {
+      const ex = x.annotations && x.annotations[cls] ? x.annotations[cls].box : null;
+      const pred = x.extra_preds && x.extra_preds[cls] ? x.extra_preds[cls][1] : null;
+      const b = ex || pred || null;
+      setDrawn(b); setSel(-1); setPoolBox(null); setPoolTouched(false); setDrawCls(cls);
+      setZoom(b ? zoomBox(x.size, b) : null);
+    } else {
+      const dr = x.review && x.review.box ? x.review.box : null;
+      const s = dr ? -1 : (x.cands.length ? 0 : -1);
+      setDrawn(dr); setSel(s); setDrawCls('tortoise');
+      const pAnn = x.annotations && x.annotations.pool;
+      const pPred = x.extra_preds && x.extra_preds.pool ? x.extra_preds.pool[1] : null;
+      setPoolBox(pAnn ? pAnn.box : pPred);
+      setPoolTouched(!!(pAnn || pPred));
+      const target = dr || (s >= 0 ? x.cands[s][1] : null) || x.hint;
+      setZoom(target ? zoomBox(x.size, target) : null);
+    }
     if (d.after) (new Image()).src = `img?f=${enc(d.after)}&w=1600`;  // the next frame, so it shows at once
-  }, [setRevCounts]);
-  useEffect(() => { api('api/review?cam=' + enc(cam) + (first ? '&first=' + enc(first) : '')).then(show).catch(e => setErr(e.message)); }, [cam, first, show]);
+  }, [setRevCounts, cls]);
+  useEffect(() => {
+    api('api/review?cam=' + enc(cam) + (first ? '&first=' + enc(first) : '') + (cls ? '&cls=' + enc(cls) : '')).then(show).catch(e => setErr(e.message));
+  }, [cam, first, cls, show]);
 
   async function send(path, body) {
     if (busyRef.current) return;
@@ -299,12 +319,15 @@ function Review({ cam, first }) {
     if (!it) return;
     let box = null;
     if (verdict === 'tortoise') {
-      box = drawn || (sel >= 0 ? it.cands[sel][1] : null);
-      if (!box) { setMsg('Drag a box around him first.'); return; }
+      box = isClsOnly ? drawn : (drawn || (sel >= 0 ? it.cands[sel][1] : null));
+      if (!box) { setMsg(isClsOnly ? 'Drag a box around the pool first.' : 'Drag a box around him first.'); return; }
     }
-    send('api/review', { file: it.file, verdict, box, cam });
+    const payload = { file: it.file, verdict, box, cam };
+    if (isClsOnly) payload.cls = cls;
+    else if (it.classes && it.classes.includes('pool') && (poolBox || poolTouched)) payload.extra = { pool: poolBox };
+    send('api/review', payload);
   }
-  const undo = () => send('api/undo', { cam });
+  const undo = () => send('api/undo', isClsOnly ? { cam, cls } : { cam });
   function pick(i) {
     if (!it || !it.cands[i]) return;
     setSel(i); setDrawn(null); setZoom(zoomBox(it.size, it.cands[i][1]));
@@ -349,7 +372,11 @@ function Review({ cam, first }) {
       const g = gest.current;
       if (!g || g.isFrame !== isFrame) return;
       if (Math.hypot(e.clientX - g.x, e.clientY - g.y) > 6) g.moved = true;
-      if (g.moved) { setDrawn(norm(g.p, map(e))); setSel(-1); }
+      if (g.moved) {
+        const b = norm(g.p, map(e));
+        if (!isClsOnly && drawCls === 'pool') { setPoolBox(b); setPoolTouched(true); }
+        else { setDrawn(b); setSel(-1); }
+      }
     },
     onPointerUp: e => {
       const g = gest.current;
@@ -358,41 +385,62 @@ function Review({ cam, first }) {
       const p = map(e);
       if (!g.moved) { tapAt(p, isFrame); return; }
       const b = norm(g.p, p), ok = b[2] - b[0] >= 4 && b[3] - b[1] >= 4;
-      setDrawn(ok ? b : null);
+      if (!isClsOnly && drawCls === 'pool') { setPoolBox(ok ? b : null); setPoolTouched(true); }
+      else { setDrawn(ok ? b : null); }
       if (ok && isFrame) setZoom(zoomBox(it.size, b));
     },
     onPointerCancel: () => { gest.current = null; },
   });
 
   const k = countsOf(ov, revCounts), cams = cam ? [cam] : camsOf(ov), sum = f => cams.reduce((a, c) => a + (k[c] ? f(k[c]) : 0), 0);
+  const isPoolMode = isClsOnly ? cls === 'pool' : (it && ov && ov.cams[it.cam]?.role === 'pool');
+  const hasMultiPool = !isClsOnly && it && it.classes && it.classes.includes('pool');
   return <>
-    <h2>Review · {cam ? camName(ov, cam) : 'both cameras'}</h2>
+    <h2>Review · {cam ? camName(ov, cam) : 'both cameras'}{isClsOnly ? ` · ${cls} labels` : ''}</h2>
     <p className="mut" style={{ margin: '0 0 4px' }}>
-      {sum(x => x.to_review)} left · checked by you: {sum(x => x.pos_you + x.neg_you + x.skipped)} · labelled by the safety checks: {sum(x => x.pos_check)} with him, {sum(x => x.neg_check)} without · from Frigate events: {sum(x => x.neg_event || 0)} without him
+      {isClsOnly
+        ? `${st ? st.remaining : '…'} frame(s) missing a ${cls} label (existing tortoise boxes are untouched)`
+        : `${sum(x => x.to_review)} left · checked by you: ${sum(x => x.pos_you + x.neg_you + x.skipped)} · labelled by the safety checks: ${sum(x => x.pos_check)} with him, ${sum(x => x.neg_check)} without · from Frigate events: ${sum(x => x.neg_event || 0)} without him`}
     </p>
-    <p className="mut" style={{ fontSize: 13, margin: '0 0 10px' }}>Drag on either picture to draw his box · tap a box to pick it · tap the frame to zoom there.</p>
+    <p className="mut" style={{ fontSize: 13, margin: '0 0 10px' }}>Drag on either picture to draw a box · tap a box to pick it · tap the frame to zoom there.</p>
     {err ? <div className="card"><p className="err">Couldn't load the next frame: {err}</p></div>
       : !st ? <p className="mut">Loading…</p>
-      : !it ? <div className="card"><p>Nothing left to review here. New frames come in every hour.</p><div className="row"><button disabled={busy} onClick={undo}>Undo the last answer</button></div></div>
+      : !it ? <div className="card"><p>{isClsOnly ? `All ${cls} labels are complete!` : 'Nothing left to review here. New frames come in every hour.'}</p><div className="row"><button disabled={busy} onClick={undo}>Undo the last answer</button>{isClsOnly && <button onClick={() => { location.hash = `#dataset/${enc(cam)}`; }}>Back to Training set</button>}</div></div>
       : <div>
-        <p style={{ margin: '0 0 8px' }}><b>{it.camName}</b> · {it.when} · {it.why}{it.review && <> · <span className="pill acc">your earlier answer: {it.review.verdict}</span></>}</p>
+        <p style={{ margin: '0 0 8px' }}><b>{it.camName}</b> · {it.when} · {it.why}{!isClsOnly && it.review && <> · <span className="pill acc">your earlier answer: {it.review.verdict}</span></>}</p>
+        {hasMultiPool && <div className="row" style={{ gap: 8, margin: '0 0 8px', alignItems: 'center' }}>
+          <span className="mut" style={{ fontSize: 13 }}>Drawing:</span>
+          <span className="seg" style={{ marginLeft: 0 }}>
+            <button className={drawCls === 'tortoise' ? 'on' : ''} onClick={() => setDrawCls('tortoise')}>Tortoise</button>
+            <button className={drawCls === 'pool' ? 'on' : ''} onClick={() => setDrawCls('pool')}>Pool {poolBox ? '✓' : ''}</button>
+          </span>
+          {poolBox && <button style={{ fontSize: 12, padding: '2px 8px' }} onClick={() => { setPoolBox(null); setPoolTouched(true); }}>Clear pool</button>}
+        </div>}
         <div className="pics">
           <div className="pic" ref={frameRef} {...drawing(mapFrame, true)}>
             <img ref={imgRef} src={`img?f=${enc(it.file)}&w=1600`} alt="" draggable={false} />
-            <svg viewBox={`0 0 ${it.size[0]} ${it.size[1]}`} preserveAspectRatio="none"><Marks it={it} sel={sel} drawn={drawn} fs={13 * it.size[0] / (fw || 800)} /></svg>
+            <svg viewBox={`0 0 ${it.size[0]} ${it.size[1]}`} preserveAspectRatio="none">
+              <Marks it={isClsOnly ? { ...it, cands: [] } : it} sel={isClsOnly ? -1 : sel} drawn={drawn}
+                     poolBox={isClsOnly ? null : poolBox} refBox={isClsOnly && it.review ? it.review.box : null}
+                     fs={13 * it.size[0] / (fw || 800)} />
+            </svg>
           </div>
           <div className="zoomwrap">
             {zoom
               ? <div className="pic" ref={zoomRef} {...drawing(mapZoom, false)}>
                 <img ref={zimgRef} src={`crop?f=${enc(it.file)}&x=${zoom.x0}&y=${zoom.y0}&s=${zoom.L}&w=720`} alt="" draggable={false} />
-                <svg viewBox={`${zoom.x0} ${zoom.y0} ${zoom.L} ${zoom.L}`} preserveAspectRatio="none"><Marks it={it} sel={sel} drawn={drawn} fs={13 * zoom.L / (zw || 400)} /></svg>
+                <svg viewBox={`${zoom.x0} ${zoom.y0} ${zoom.L} ${zoom.L}`} preserveAspectRatio="none">
+                  <Marks it={isClsOnly ? { ...it, cands: [] } : it} sel={isClsOnly ? -1 : sel} drawn={drawn}
+                         poolBox={isClsOnly ? null : poolBox} refBox={isClsOnly && it.review ? it.review.box : null}
+                         fs={13 * zoom.L / (zw || 400)} />
+                </svg>
               </div>
               : <span className="mut" style={{ padding: 20 }}>Tap the picture to zoom</span>}
           </div>
         </div>
         <div className="actions">
-          <button className="yes" disabled={busy || !(drawn || sel >= 0)} onClick={() => answer('tortoise')}>{ov && ov.cams[it.cam]?.role === 'pool' ? 'Pool here' : "That's him"} <kbd>Y</kbd></button>
-          <button className="no" disabled={busy} onClick={() => answer('none')}>{ov && ov.cams[it.cam]?.role === 'pool' ? 'No pool' : 'Not in this frame'} <kbd>N</kbd></button>
+          <button className="yes" disabled={busy || !(drawn || (!isClsOnly && sel >= 0))} onClick={() => answer('tortoise')}>{isPoolMode ? 'Pool here' : "That's him"} <kbd>Y</kbd></button>
+          <button className="no" disabled={busy} onClick={() => answer('none')}>{isPoolMode ? 'No pool' : 'Not in this frame'} <kbd>N</kbd></button>
           <button disabled={busy} onClick={() => answer('skip')}>Can't tell <kbd>S</kbd></button>
           <button disabled={busy} onClick={undo}>Undo <kbd>Z</kbd></button>
         </div>
@@ -676,8 +724,10 @@ function RunCard({ r, st, focus, logOpen, log, act, toggleLog, busy }) {
       </div>
       {detOpen && <div className="run-det">
         <div><b>Timeline:</b> proposed {at(r.created)}{r.started ? ` · started ${at(r.started)}` : ''}{r.finished ? ` · ended ${at(r.finished)}` : ''}</div>
-        <div><b>Model:</b> {(cfg.model || 'yolo11n.pt').replace(/\.pt$/i, '').replace(/^yolo/i, 'YOLO')} · {cfg.imgsz}px · {cfg.epochs}ep{res.conf != null ? ` · conf ${res.conf}` : ''}{r.server_name ? ` · ${r.server_name}` : ''}</div>
+        <div><b>Model:</b> {(cfg.model || 'yolo11n.pt').replace(/\.pt$/i, '').replace(/^yolo/i, 'YOLO')} · {cfg.imgsz}px · {cfg.epochs}ep{cfg.classes && cfg.classes.length > 1 ? ` · ${cfg.classes.join(' + ')}` : ''}{res.conf != null ? ` · conf ${res.conf}` : ''}{r.server_name ? ` · ${r.server_name}` : ''}</div>
         {k.pos !== undefined && <div><b>Frames:</b> {k.pos} Him ({k.pos_you} human) · {k.neg} Not him ({k.neg_you} human){k.train_days ? ` · ${k.train_days} days` : ''}</div>}
+        {k.extra_classes && Object.entries(k.extra_classes).map(([cn, es]) => <div key={cn}><b>{cn[0].toUpperCase() + cn.slice(1)} labels:</b> {es.pos} boxed · {es.neg} none ({es.you} human, {es.prelabel} prelabeled{es.missing ? `, ${es.missing} missing` : ''})</div>)}
+        {res.test && res.test.this && res.test.this.extra && Object.entries(res.test.this.extra).map(([cn, eo]) => <div key={cn}><b>Test · {cn[0].toUpperCase() + cn.slice(1)}:</b> {eo.found}/{eo.with_obj} found · {eo.false_alarms}/{eo.without_obj} false alarms</div>)}
         {k.in_use_run != null && <div><b>Incremental vs #{k.in_use_run}:</b> kept {k.from_in_use} · +{k.new} new · {k.known} known{k.waiting ? ` · ${k.waiting} waiting` : ''}</div>}
         {k.test_days && k.test_days.length > 0 && <div><b>Test days:</b> {k.test_days.map(fmtDay).join(', ')} ({k.test} frames: {k.test_pos}+ / {(k.test || 0) - (k.test_pos || 0)}-)</div>}
         {k.capped && Object.keys(k.capped).length > 0 && <div><b>Day caps:</b> {Object.entries(k.capped).map(([d, ab]) => `${fmtDay(d)} ${ab[0]}→${ab[1]}`).join(', ')}</div>}
@@ -858,20 +908,35 @@ function Dataset({ cam }) {
   const c = cam || camsOf(ov, 'yard')[0] || camsOf(ov)[0];
   const [source, setSource] = useState('all');
   const [label, setLabel] = useState('all');
+  const [poolFilter, setPoolFilter] = useState('all');
   const [sort, setSort] = useState('newest');
   const [page, setPage] = useState(1);
   const [st, setSt] = useState(null);
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState('');
-  const load = useCallback((p = page, s = source, l = label, so = sort) => {
+  const [preBusy, setPreBusy] = useState(false);
+  const load = useCallback((p = page, s = source, l = label, so = sort, pf = poolFilter) => {
     if (!c) return;
-    api(`api/dataset?cam=${enc(c)}&source=${enc(s)}&label=${enc(l)}&sort=${enc(so)}&page=${p}&limit=48`)
+    api(`api/dataset?cam=${enc(c)}&source=${enc(s)}&label=${enc(l)}&sort=${enc(so)}&pool=${enc(pf)}&page=${p}&limit=48`)
       .then(d => { setSt(d); setErr(''); })
       .catch(e => setErr(e.message));
-  }, [c, page, source, label, sort]);
-  useEffect(() => { load(page, source, label, sort); }, [c, page, source, label, sort, load]);
+  }, [c, page, source, label, sort, poolFilter]);
+  useEffect(() => { load(page, source, label, sort, poolFilter); }, [c, page, source, label, sort, poolFilter, load]);
 
   function setFilter(fn) { setPage(1); fn(); }
+  async function runPrelabel() {
+    if (preBusy) return;
+    setPreBusy(true);
+    try {
+      const r = await api('api/prelabel/pool', { cam: c });
+      toast(`Pool pre-label: ${r.prelabeled} auto-boxed, ${r.already_human} human (${r.migrated} migrated), ${r.needs_review} need review`);
+      load(page, source, label, sort, poolFilter);
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      setPreBusy(false);
+    }
+  }
   async function markNotHim(item) {
     if (busy) return;
     setBusy(item.file);
@@ -879,7 +944,7 @@ function Dataset({ cam }) {
       await api('api/review', { file: item.file, verdict: 'none', box: null, cam: c });
       toast('Marked Not him (human reviewed)');
       loadOv();
-      load(page, source, label, sort);
+      load(page, source, label, sort, poolFilter);
     } catch (e) {
       toast(e.message);
     } finally {
@@ -889,7 +954,7 @@ function Dataset({ cam }) {
 
   if (err) return <><h2>Training set</h2><div className="card"><p className="err">Couldn't load: {err}</p></div></>;
   if (!st) return <><h2>Training set</h2><p className="mut">Loading…</p></>;
-  const k = st.counts || {};
+  const k = st.counts || {}, pk = st.pool_counts;
   const pager = st.pages > 1 && <div className="row" style={{ justifyContent: 'space-between', margin: '10px 0' }}>
     <span className="mut">{st.total} frame{st.total === 1 ? '' : 's'} · page {st.page} of {st.pages}</span>
     <div className="row" style={{ gap: 6 }}>
@@ -900,6 +965,28 @@ function Dataset({ cam }) {
   return <>
     <h2>Training set · {st.camName}</h2>
     {st.coverage && <CoverageMap cov={st.coverage} />}
+    {pk && <div className="card" style={{ marginBottom: 10 }}>
+      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+        <div>
+          <b>Pool labels (multi-class):</b> {pk.pos + pk.neg}/{k.training || 0} labeled
+          <span className="mut"> · {pk.you} human · {pk.prelabel} prelabeled · {pk.missing} missing</span>
+        </div>
+        <div className="row" style={{ gap: 6 }}>
+          <button disabled={preBusy} onClick={runPrelabel}>{preBusy ? 'Pre-labeling pool…' : 'Pre-label pool'}</button>
+          {pk.missing > 0 && <button className="pri" onClick={() => { location.hash = `#review/${enc(c)}?cls=pool`; }}>Verify missing pools ({pk.missing})</button>}
+        </div>
+      </div>
+      <div className="row" style={{ gap: 8, marginTop: 8 }}>
+        <span className="mut" style={{ fontSize: 13 }}>Pool:</span>
+        <span className="seg" style={{ marginLeft: 0 }}>
+          <button className={poolFilter === 'all' ? 'on' : ''} onClick={() => setFilter(() => setPoolFilter('all'))}>All</button>
+          <button className={poolFilter === 'prelabel' ? 'on' : ''} onClick={() => setFilter(() => setPoolFilter('prelabel'))}>Prelabeled ({pk.prelabel})</button>
+          <button className={poolFilter === 'you' ? 'on' : ''} onClick={() => setFilter(() => setPoolFilter('you'))}>Human ({pk.you})</button>
+          <button className={poolFilter === 'missing' ? 'on' : ''} onClick={() => setFilter(() => setPoolFilter('missing'))}>Missing ({pk.missing})</button>
+          <button className={poolFilter === 'none' ? 'on' : ''} onClick={() => setFilter(() => setPoolFilter('none'))}>No pool ({pk.neg})</button>
+        </span>
+      </div>
+    </div>}
     <div className="card">
       <div className="row" style={{ gap: 10, justifyContent: 'space-between' }}>
         <div className="row" style={{ gap: 8 }}>
@@ -931,23 +1018,30 @@ function Dataset({ cam }) {
       const [W, H] = it.size || [16, 9];
       const labTxt = it.label === 'pos' ? 'Him' : it.label === 'neg' ? 'Not him' : it.label === 'skip' ? 'Skipped' : 'To review';
       const labCls = it.label === 'pos' ? 'ok' : it.label === 'neg' ? 'bad' : 'acc';
+      const pa = it.annotations && it.annotations.pool;
       return <figure key={it.file} className="card" style={{ padding: 8, margin: 0 }}>
         <div className="pic" style={{ borderRadius: 6, overflow: 'hidden', cursor: 'pointer' }}
              onClick={() => { location.hash = `#review/${enc(c)}?first=${enc(it.file)}`; }}>
           <img loading="lazy" src={`img?f=${enc(it.file)}&w=480`} alt="" />
-          {it.box && <svg viewBox={`0 0 ${W} ${H}`}><rect className="sel" {...R(it.box)} /></svg>}
+          {(it.box || (pa && pa.box)) && <svg viewBox={`0 0 ${W} ${H}`}>
+            {pa && pa.box && <rect {...R(pa.box)} fill="rgba(0,212,255,0.08)" stroke="#00d4ff" strokeWidth="6" strokeDasharray={pa.source === 'prelabel' ? '14 8' : undefined} />}
+            {it.box && <rect className="sel" {...R(it.box)} />}
+          </svg>}
         </div>
         <figcaption style={{ display: 'flex', flexDirection: 'column', gap: 5, padding: '6px 2px 2px' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
             <span>{it.when}</span>
             <span style={{ display: 'flex', gap: 4 }}>
               <span className={'pill ' + labCls} style={{ fontSize: 11, padding: '0 6px' }}>{labTxt}</span>
-              <span className={'pill' + (it.human ? ' acc' : '')} style={{ fontSize: 11, padding: '0 6px' }}>{it.human ? 'Human' : 'Auto'}</span>
+              {pk && (pa
+                ? <span className="pill" style={{ fontSize: 11, padding: '0 6px', borderColor: '#00d4ff', color: '#00d4ff' }}>{pa.box ? (pa.source === 'prelabel' ? 'Pool (pre)' : 'Pool') : 'No pool'}</span>
+                : <span className="pill bad" style={{ fontSize: 11, padding: '0 6px' }}>Pool ?</span>)}
             </span>
           </div>
           <div style={{ display: 'flex', gap: 4, justifyContent: 'flex-end' }}>
+            {pk && <button style={{ padding: '2px 7px', fontSize: 12 }} onClick={() => { location.hash = `#review/${enc(c)}?cls=pool&first=${enc(it.file)}`; }}>Fix pool</button>}
             {it.label !== 'neg' && <button className="no" style={{ padding: '2px 7px', fontSize: 12 }} disabled={!!busy} onClick={() => markNotHim(it)}>Not him</button>}
-            <button style={{ padding: '2px 7px', fontSize: 12 }} onClick={() => { location.hash = `#review/${enc(c)}?first=${enc(it.file)}`; }}>Edit in Review</button>
+            <button style={{ padding: '2px 7px', fontSize: 12 }} onClick={() => { location.hash = `#review/${enc(c)}?first=${enc(it.file)}`; }}>Edit</button>
           </div>
         </figcaption>
       </figure>;
@@ -1367,7 +1461,7 @@ function Storage() {
 // ── App ───────────────────────────────────────────────────────────────────────
 function Page({ route }) {
   const { page, arg } = route;
-  if (page === 'review') return <Review key={arg + ':' + (route.params?.first || '')} cam={arg} first={route.params?.first || ''} />;
+  if (page === 'review') return <Review key={arg + ':' + (route.params?.first || '') + ':' + (route.params?.cls || '')} cam={arg} first={route.params?.first || ''} cls={route.params?.cls || ''} />;
   if (page === 'dataset') return <Dataset key={arg} cam={arg} />;
   if (page === 'outline') return <Outline />;
   if (page === 'training') return <Training key={arg} focus={arg ? +arg : null} />;

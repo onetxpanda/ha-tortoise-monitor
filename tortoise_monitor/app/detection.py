@@ -308,8 +308,11 @@ class Manager:
                 self.log(f"detection {cam}: frame not used ({unusable}); no answer")
             return
         is_thermal = rules.role(cam) == "thermal"
+        is_yard = rules.role(cam) == "yard"
+        tort_dets = [d for d in dets if (d[2] if len(d) > 2 else 0) == 0]
+        pool_dets = [d for d in dets if len(d) > 2 and d[2] == 1 and d[0] >= rules.MODEL_YES] if is_yard else []
         with self.lock:
-            top = dets[0] if dets and dets[0][0] >= rules.MODEL_YES else None
+            top = tort_dets[0] if tort_dets and tort_dets[0][0] >= rules.MODEL_YES else None
             poly = rules.outline(cam) if rules.outlined(cam) else None
             place = rules.place(cam, top[1], size, poly) if top else None
             box_pct = None
@@ -329,6 +332,36 @@ class Manager:
             centroid = (box_pct["cx_pct"], box_pct["cy_pct"]) if (box_pct and is_thermal) else None
             st.update(source=source, device=device, ts=ts, ms=ms, seen=bool(top), place=place,
                       score=top[0] if top else None, run=run, centroid=centroid, box_pct=box_pct)
+        # If the active yard model is multi-class (cls 1 = pool), update live pool location directly
+        if pool_dets and size[0] > 0 and size[1] > 0:
+            phit = None
+            for pd in pool_dets:
+                cxn = (pd[1][0] + pd[1][2]) * 0.5 / size[0]
+                cyn = (pd[1][1] + pd[1][3]) * 0.5 / size[1]
+                if not poly or rules.inside((cxn, cyn), poly):
+                    phit = pd
+                    break
+            if phit:
+                sc, bx = float(phit[0]), phit[1]
+                ell = [
+                    round((bx[0] + bx[2]) * 50.0 / size[0], 2),
+                    round((bx[1] + bx[3]) * 50.0 / size[1], 2),
+                    round((bx[2] - bx[0]) * 50.0 / size[0], 2),
+                    round((bx[3] - bx[1]) * 50.0 / size[1], 2),
+                ]
+                save_snap = None
+                with self.lock:
+                    prev = self._pool_auto or {}
+                    prev_ell = prev.get("ellipse")
+                    moved = (not prev_ell) or any(abs(a - b) >= 1.5 for a, b in zip(prev_ell, ell))
+                    age_ok = (ts - float(prev.get("ts") or 0)) >= 600.0
+                    self._pool_auto = {"cam": cam, "pool_cam": cam, "run": run, "score": round(sc, 3), "ellipse": ell, "ts": ts}
+                    if moved or age_ok or prev.get("run") != run:
+                        save_snap = dict(self._pool_auto)
+                if save_snap:
+                    db.kv_set("pool_auto", save_snap)
+                    if moved or prev.get("run") != run:
+                        self.log(f"pool: multi-class run {run} located {cam} pool at {ell} ({sc:.2f})")
         c = db.connect()
         hour = ts - ts % 3600
         c.execute("INSERT INTO cycles(camera, hour, n, seen, outside) VALUES (?,?,1,?,?) "
@@ -1007,6 +1040,9 @@ class Manager:
                 continue
             if _parse_pool_zone((cams.get(src_cam) or {}).get("pool_zone")) is not None:
                 continue  # manual override configured on source yard camera
+            src_m = db.kv_get(f"model:{src_cam}") or {}
+            if "pool" in (src_m.get("classes") or []):
+                continue  # active multi-class yard model already locates the pool live every 5 s
             m = db.kv_get(f"model:{pool_cam}")
             if not m or not os.path.exists(model_files(m["run"])["xml"]):
                 with self.lock:
@@ -1041,7 +1077,8 @@ class Manager:
                 ms = (time.time() - t0) * 1000.0
                 poly = rules.outline(src_cam)
                 hit = None
-                for sc, bx in dets:
+                for d in dets:
+                    sc, bx = d[0], d[1]
                     if sc < rules.MODEL_YES:
                         break
                     cxn = (bx[0] + bx[2]) * 0.5 / max(1, w)

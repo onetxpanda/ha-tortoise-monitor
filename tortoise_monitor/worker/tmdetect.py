@@ -89,19 +89,25 @@ def nms(boxes, scores, iou=0.7):
 
 def decode(out, lb, conf=0.1, iou=0.7, max_det=20):
     """Raw head output (1, 4 + classes, anchors): centre-x, centre-y, width,
-    height in input pixels, then class scores -> [[score, [x0, y0, x1, y1]], ...]
-    in frame pixels, best first (one class: the tortoise)."""
+    height in input pixels, then per-class scores -> [[score, [x0, y0, x1, y1], cls_id], ...]
+    in frame pixels, best first (per-class NMS)."""
     p = np.asarray(out, np.float32)[0]
-    scores = p[4:].max(0)
-    m = scores > conf
-    if not m.any():
-        return []
-    cx, cy, w, h = p[0, m], p[1, m], p[2, m], p[3, m]
-    boxes = np.stack([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2], 1)
-    s = scores[m]
-    keep = nms(boxes, s, iou)[:max_det]
-    fb = lb.to_frame(boxes[keep])
-    return [[round(float(s[k]), 4), [round(float(v), 1) for v in fb[j]]] for j, k in enumerate(keep)]
+    n_cls = p.shape[0] - 4
+    res = []
+    for cid in range(n_cls):
+        scores = p[4 + cid]
+        m = scores > conf
+        if not m.any():
+            continue
+        cx, cy, w, h = p[0, m], p[1, m], p[2, m], p[3, m]
+        boxes = np.stack([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2], 1)
+        s = scores[m]
+        keep = nms(boxes, s, iou)[:max_det]
+        fb = lb.to_frame(boxes[keep])
+        for j, k in enumerate(keep):
+            res.append([round(float(s[k]), 4), [round(float(v), 1) for v in fb[j]], cid])
+    res.sort(key=lambda d: -d[0])
+    return res[:max_det]
 
 
 class OpenVinoDetector:
