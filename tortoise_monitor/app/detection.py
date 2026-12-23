@@ -49,6 +49,7 @@ PATROL_PATH_PCT = 150.0         # cumulative smooth travel >= 150% of frame in 1
 PATROL_SPAN_PCT = 35.0          # spatial span >= 35% of frame (not pacing in one spot)
 POOL_SUSTAIN_S = 15.0           # must stay in soaking pool >= 15s (ignores rim walk-bys)
 POOL_MISS_GRACE_S = 15.0        # tolerate brief missed detection while in pool
+POOL_ELLIPSE_INSET = 0.85       # inset auto-detected pool box to interior water area (excludes outer rim)
 LOC_SUSTAIN_S = 20.0            # house <-> out must hold >= 20s (ignores IR switches / 1-frame misses)
 
 
@@ -769,12 +770,15 @@ class Manager:
             bp = y_st["box_pct"]
             # Foot point in % of frame (bottom-center of box, matching rules.foot)
             fx, fy = float(bp["cx_pct"]), float(bp["y2_pct"])
+            # Box center in % of frame (used for pool check so walking behind the back rim doesn't trip swimming)
+            bcx, bcy = float(bp["cx_pct"]), float(bp["cy_pct"])
 
-            # 1. Went swimming (soaking pool zone dwell — manual pool_zone or auto-detected cyan pool)
+            # 1. Went swimming (soaking pool zone dwell — manual pool_zone or auto-detected pool)
             pool = _parse_pool_zone((config.cameras().get(y_cam) or {}).get("pool_zone"))
             if pool is None and isinstance(self._pool_auto, dict) and self._pool_auto.get("ellipse"):
-                pool = ("ellipse", self._pool_auto["ellipse"])
-            if pool and _point_in_pool(fx, fy, pool):
+                pcx, pcy, prx, pry = self._pool_auto["ellipse"]
+                pool = ("ellipse", [pcx, pcy, prx * POOL_ELLIPSE_INSET, pry * POOL_ELLIPSE_INSET])
+            if pool and _point_in_pool(bcx, bcy, pool):
                 self._pool_last_in = now
                 if self._pool_since is None:
                     self._pool_since = ts
@@ -784,7 +788,7 @@ class Manager:
                         if not any(abs(ts - t) < 600.0 for t in swims):
                             swims.append(ts)
                             db.kv_set("swim_history", swims)
-                        log_msgs.append(f"activity: Went swimming ({fx:.1f}%, {fy:.1f}%)")
+                        log_msgs.append(f"activity: Went swimming ({bcx:.1f}%, {bcy:.1f}%)")
             elif self._pool_since is not None and (now - self._pool_last_in) > POOL_MISS_GRACE_S:
                 self._pool_since = None
 
@@ -951,6 +955,14 @@ class Manager:
             self.activity = {"date": today, "events": norm[-24:]}
             snap = dict(self.activity)
         db.kv_set("activity_log", snap)
+        # Keep today's swim_history entries in sync when events are edited/cleaned manually
+        prev_swims = [float(t) for t in (db.kv_get("swim_history", []) or []) if now - float(t) <= 14 * 86400]
+        kept_swims = [t for t in prev_swims if datetime.fromtimestamp(t).astimezone().strftime("%Y-%m-%d") != today]
+        today_swims = [e["ts"] for e in norm if e.get("kind") == "pool"]
+        new_swims = sorted(kept_swims + today_swims)
+        if new_swims != sorted(prev_swims):
+            db.kv_set("swim_history", new_swims)
+            threading.Thread(target=self._refresh_stats, daemon=True).start()
         self._publish_activity(now)
         return snap
 
