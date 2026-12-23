@@ -28,14 +28,11 @@ STALE_S = 60            # a camera with no result this long: its entities go to 
 # a camera changes nothing.
 LOCATION_TEXT = {"house": "House", "out": "Out of house", "outside": "Outside walls"}
 SNAP_EVERY_S = 30       # last-location picture: at most this often while he stays put
-WAKE_DIST_PCT = 10.0    # centroid shift (% of frame) from sleeping anchor; overnight wiggles are <3%
 WAKE_SUSTAIN_S = 45.0   # must stay shifted at least this long (ignores 1-2 frame detector jitter)
 WAKE_MIN_HOUR = 5.5     # before 5:30 AM local, re-anchor overnight wiggles instead of waking
 SLEEP_MIN_HOUR = 14.5   # 2:30 PM local: earliest hour to confirm bedtime
 SLEEP_TRACK_HOUR = 13.5 # 1:30 PM local: begin stillness window early if already awake today
-SLEEP_STILL_RADIUS = 4.0     # % of frame: staying within this radius counts as settled
 SLEEP_CONFIRM_S = 35 * 60.0  # 35 minutes of continuous stillness to confirm bedtime
-SLEEP_WAKE_DIST = 6.0        # % of frame: sustained shift > 6% reverses a late-afternoon nap
 SLEEP_WAKE_SUSTAIN_S = 45.0  # must stay shifted at least this long to cancel bedtime
 SLEEP_MISS_TOLERANCE_S = 180.0  # tolerate brief missed house detections without resetting stillness
 ACTIVITY_COOLDOWN_S = 300.0     # 5 min dedup for identical consecutive activity events
@@ -50,7 +47,9 @@ PATROL_SPAN_PCT = 35.0          # spatial span >= 35% of frame (not pacing in on
 POOL_SUSTAIN_S = 15.0           # must stay in soaking pool >= 15s (ignores rim walk-bys)
 POOL_MISS_GRACE_S = 15.0        # tolerate brief missed detection while in pool
 POOL_ELLIPSE_INSET = 0.85       # inset auto-detected pool box to interior water area (excludes outer rim)
+POOL_MEDIAN_WINDOW = 7          # rolling median of recent pool boxes (ignores 1-frame stretched detections)
 LOC_SUSTAIN_S = 20.0            # house <-> out must hold >= 20s (ignores IR switches / 1-frame misses)
+OUTSIDE_SUSTAIN_S = 12.0        # outside-walls must hold >= 12s (~3 frames) before latching escape alert
 
 
 def server_fresh_s():
@@ -262,6 +261,7 @@ class Manager:
         self.last_seen = db.kv_get("last_seen", None)
         self.location = db.kv_get("location", None)          # {"place": house|out|outside, "since": ts}
         self._loc_pending = None                             # (place, since_ts) awaiting LOC_SUSTAIN_S
+        self._outside_since = None                           # first ts of continuous yard outside-walls sighting
         self.awake = db.kv_get("awake_state", None)          # {"date", "awake", "woke_at", "reason", "anchor", "moved_since"}
         self.asleep = db.kv_get("asleep_state", None)        # {"date", "asleep", "asleep_at", "reason", "anchor", "still_since", "last_box_ts", "moved_since"}
         self.activity = db.kv_get("activity_log", None)      # {"date", "events": [{"text", "kind", "ts"}]}
@@ -270,6 +270,8 @@ class Manager:
         self._pool_since = None
         self._pool_last_in = 0.0
         self._pool_auto = db.kv_get("pool_auto", None)       # {"cam", "pool_cam", "run", "score", "ellipse": [cx,cy,rx,ry], "ts"}
+        self._pool_samples = []                              # recent raw pool ellipses for rolling median
+        self._pool_samples_key = None                        # (cam, run) for self._pool_samples
         self._pool_scan_at = 0.0
         self._pool_model_run = None
         self._pool_det = None                                # (run_id, OpenVinoDetector) cached for periodic scans
@@ -351,18 +353,33 @@ class Manager:
                     round((bx[3] - bx[1]) * 50.0 / size[1], 2),
                 ]
                 save_snap = None
+                log_pool = False
                 with self.lock:
                     prev = self._pool_auto or {}
                     prev_ell = prev.get("ellipse")
-                    moved = (not prev_ell) or any(abs(a - b) >= 1.5 for a, b in zip(prev_ell, ell))
-                    age_ok = (ts - float(prev.get("ts") or 0)) >= 600.0
-                    self._pool_auto = {"cam": cam, "pool_cam": cam, "run": run, "score": round(sc, 3), "ellipse": ell, "ts": ts}
-                    if moved or age_ok or prev.get("run") != run:
-                        save_snap = dict(self._pool_auto)
+                    skey = (cam, run)
+                    if self._pool_samples_key != skey:
+                        self._pool_samples = []
+                        self._pool_samples_key = skey
+                    self._pool_samples.append(ell)
+                    if len(self._pool_samples) > POOL_MEDIAN_WINDOW:
+                        del self._pool_samples[:-POOL_MEDIAN_WINDOW]
+                    # If we already have a saved pool for this cam/run, wait for 3 samples so a single
+                    # stretched frame right after restart can't overwrite it; otherwise take rolling median.
+                    have_saved = bool(prev_ell and prev.get("cam") == cam and prev.get("run") == run)
+                    if not have_saved or len(self._pool_samples) >= 3:
+                        mid = len(self._pool_samples) // 2
+                        med = [round(sorted(s[i] for s in self._pool_samples)[mid], 2) for i in range(4)]
+                        moved = (not prev_ell) or any(abs(a - b) >= 1.5 for a, b in zip(prev_ell, med))
+                        age_ok = (ts - float(prev.get("ts") or 0)) >= 600.0
+                        self._pool_auto = {"cam": cam, "pool_cam": cam, "run": run, "score": round(sc, 3), "ellipse": med, "ts": ts}
+                        if moved or age_ok or prev.get("run") != run:
+                            save_snap = dict(self._pool_auto)
+                            log_pool = moved or prev.get("run") != run
                 if save_snap:
                     db.kv_set("pool_auto", save_snap)
-                    if moved or prev.get("run") != run:
-                        self.log(f"pool: multi-class run {run} located {cam} pool at {ell} ({sc:.2f})")
+                    if log_pool:
+                        self.log(f"pool: multi-class run {run} located {cam} pool at {save_snap['ellipse']} ({sc:.2f})")
         c = db.connect()
         hour = ts - ts % 3600
         c.execute("INSERT INTO cycles(camera, hour, n, seen, outside) VALUES (?,?,1,?,?) "
@@ -442,7 +459,17 @@ class Manager:
             if not rows or not any(f for _, f in rows):
                 return None                               # not running: unknown
             return any(f and st["seen"] and (place is None or st["place"] == place) for st, f in rows)
-        house, yard, walls = any_seen("house"), any_seen("yard"), any_seen("yard", "outside")
+        house, yard, raw_walls = any_seen("house"), any_seen("yard"), any_seen("yard", "outside")
+        with self.lock:
+            if raw_walls:
+                if self._outside_since is None:
+                    self._outside_since = now
+                walls = (now - self._outside_since) >= OUTSIDE_SUSTAIN_S
+                outside_since = self._outside_since
+            else:
+                self._outside_since = None
+                walls = raw_walls
+                outside_since = None
         self.mqtt.state("in_house", house)
         self.mqtt.state("in_yard", yard)
         self.mqtt.state("outside_walls", walls)
@@ -480,7 +507,7 @@ class Manager:
             if new != cur:
                 if cur is None or new == "outside":
                     self._loc_pending = None
-                    self.set_location(new, "")
+                    self.set_location(new, "", ts=outside_since if new == "outside" else None)
                 else:
                     if not self._loc_pending or self._loc_pending[0] != new:
                         self._loc_pending = (new, now)
@@ -516,7 +543,7 @@ class Manager:
                 self.mqtt.state("thermal_position", "occluded")
                 self.mqtt.attributes("thermal_position", {"valid": False, **bp, "spot_occluded": True,
                                                           "score": t_st["score"], "camera": t_cam, "ts": t_st["ts"]})
-                self._push_thermal_spot(0.0, 0.0, False, now, box_pct=bp)
+                self._push_thermal_spot(0.0, 0.0, False, now, box_pct=None)
         elif by_role.get("thermal"):
             self.mqtt.state("thermal_position", "none")
             self.mqtt.attributes("thermal_position", {"valid": False})
@@ -720,7 +747,7 @@ class Manager:
         if not svc:
             return
         use_box = "track_box" in svc
-        eff_valid = bool(box_pct) if use_box else bool(valid)
+        eff_valid = bool(valid and box_pct) if use_box else bool(valid)
         key = ((box_pct["x1_pct"], box_pct["y1_pct"], box_pct["x2_pct"], box_pct["y2_pct"]) if (use_box and box_pct)
                else (x_pct, y_pct))
         with self.lock:
