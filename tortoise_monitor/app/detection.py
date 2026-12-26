@@ -564,8 +564,8 @@ class Manager:
             al = self.aligner.get(yard_cams[0]) or {}
             st_name = al.get("status") or ("pending" if rules.outline(yard_cams[0]) else "no_outline")
             moved = st_name == "lost"
-            al_attrs = {k: al.get(k) for k in ("status", "shift_pct", "max_shift_pct", "dx_pct", "dy_pct",
-                                               "rot_deg", "visible_pct", "inliers", "good", "reason",
+            al_attrs = {k: al.get(k) for k in ("status", "method", "shift_pct", "max_shift_pct", "dx_pct", "dy_pct",
+                                               "rot_deg", "visible_pct", "inliers", "good", "ecc_cc", "reason",
                                                "checked_at", "aligned_at", "ref_frame", "night_skipped")
                         if al.get(k) is not None}
             self.mqtt.state("yard_camera_moved", moved)
