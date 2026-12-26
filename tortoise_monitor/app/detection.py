@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 
 import numpy as np
 
-from . import config, db, ha, rules, stats
+from . import align, config, db, ha, rules, stats
 from . import paths_worker  # noqa: F401  (puts the shared detector module on the path)
 import tmdetect as D
 
@@ -276,6 +276,8 @@ class Manager:
         self._pool_model_run = None
         self._pool_det = None                                # (run_id, OpenVinoDetector) cached for periodic scans
         self._stats_scan_at = 0.0
+        self._align_running = False
+        self.aligner = align.OutlineAligner(log=self.log)
         self._thermal_valid = False
         self._thermal_pushed_at = 0.0
         self._thermal_pushed_xy = None
@@ -316,7 +318,7 @@ class Manager:
         pool_dets = [d for d in dets if len(d) > 2 and d[2] == 1 and d[0] >= rules.MODEL_YES] if is_yard else []
         with self.lock:
             top = tort_dets[0] if tort_dets and tort_dets[0][0] >= rules.MODEL_YES else None
-            poly = rules.outline(cam) if rules.outlined(cam) else None
+            poly = rules.effective_outline(cam) if rules.outlined(cam) else None
             place = rules.place(cam, top[1], size, poly) if top else None
             box_pct = None
             if top and size[0] and size[1]:
@@ -557,6 +559,19 @@ class Manager:
                                                "score": self.last_seen["score"], "detected_by": self.last_seen["source"]})
         srcs = sorted({st["device"] for st in self.cams.values() if st["ts"] and now - st["ts"] < STALE_S and st["device"]})
         self.mqtt.state("detector", "; ".join(srcs) if srcs else "not running")
+        yard_cams = [c_name for c_name, cc in config.cameras().items() if cc.get("role") == "yard"]
+        if yard_cams:
+            al = self.aligner.get(yard_cams[0]) or {}
+            st_name = al.get("status") or ("pending" if rules.outline(yard_cams[0]) else "no_outline")
+            moved = st_name == "lost"
+            al_attrs = {k: al.get(k) for k in ("status", "shift_pct", "max_shift_pct", "dx_pct", "dy_pct",
+                                               "rot_deg", "visible_pct", "inliers", "good", "reason",
+                                               "checked_at", "aligned_at", "ref_frame", "night_skipped")
+                        if al.get(k) is not None}
+            self.mqtt.state("yard_camera_moved", moved)
+            self.mqtt.attributes("yard_camera_moved", al_attrs)
+            self.mqtt.state("outline_alignment", st_name)
+            self.mqtt.attributes("outline_alignment", al_attrs)
 
     @staticmethod
     def _body_size(box):
@@ -1114,7 +1129,7 @@ class Manager:
                 t0 = time.time()
                 dets = D.decode(self._pool_det[1](lb.pad_rgb(rgb)), lb)
                 ms = (time.time() - t0) * 1000.0
-                poly = rules.outline(src_cam)
+                poly = rules.effective_outline(src_cam)
                 hit = None
                 for d in dets:
                     sc, bx = d[0], d[1]
@@ -1154,6 +1169,17 @@ class Manager:
             except Exception as e:
                 self.log(f"pool: scan {pool_cam}: {e}")
 
+    def _scan_align(self):
+        try:
+            for cam, cc in config.cameras().items():
+                if cc.get("role") == "yard" and self.aligner.due(cam):
+                    self.aligner.check_cam(cam)
+            self.publish()
+        except Exception as e:
+            self.log(f"align: {e}")
+        finally:
+            self._align_running = False
+
     def _loop(self):
         """Every 2 s: hand each camera to the server or to this add-on."""
         while True:
@@ -1176,6 +1202,9 @@ class Manager:
         if now - self._stats_scan_at >= 900.0:
             self._stats_scan_at = now
             threading.Thread(target=self._refresh_stats, daemon=True).start()
+        if not self._align_running and any(cc.get("role") == "yard" and self.aligner.due(k, now) for k, cc in cams.items()):
+            self._align_running = True
+            threading.Thread(target=self._scan_align, daemon=True).start()
         for cam, cc in cams.items():
             if cc.get("role") == "pool":
                 continue
@@ -1205,4 +1234,5 @@ class Manager:
             st["fresh"] = st["ts"] is not None and now - st["ts"] < stale
             st["model"] = db.kv_get(f"model:{cam}")
             out[cam] = st
-        return {"cameras": out, "last_seen": self.last_seen, "location": self.location, "pool": self._pool_auto}
+        return {"cameras": out, "last_seen": self.last_seen, "location": self.location, "pool": self._pool_auto,
+                "alignment": self.aligner.summary()}

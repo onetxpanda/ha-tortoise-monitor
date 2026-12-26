@@ -187,7 +187,11 @@ function Nav({ route, onPick }) {
   };
   items.push({ key: 'dataset', href: `#dataset/${all[0] || ''}`, label: 'Training set',
     kids: all.map(c => [`#dataset/${c}`, camName(o, c), <Badge>{trainCount(c) || ''}</Badge>]) });
-  items.push({ key: 'outline', href: '#outline', label: 'Pen outline', badge: camsOf(o, 'yard').some(c => !o.cams[c].outline) ? <Badge cls="bad">not drawn</Badge> : null, kids: [] });
+  const yardNotDrawn = camsOf(o, 'yard').some(c => !o.cams[c].outline);
+  const yardMoved = camsOf(o, 'yard').some(c => o.cams[c].alignment && o.cams[c].alignment.status === 'lost');
+  items.push({ key: 'outline', href: '#outline', label: 'Pen outline',
+    badge: yardNotDrawn ? <Badge cls="bad">not drawn</Badge> : yardMoved ? <Badge cls="bad">camera moved</Badge> : null,
+    needs: yardNotDrawn || yardMoved, kids: [] });
   const open_ = [...o.runs.running, ...o.runs.proposed, ...o.runs.approved];
   const runLab = r => {
     if (r.status === 'proposed') return 'waiting for you';
@@ -491,6 +495,7 @@ function Outline() {
   const [hist, setHist] = useState([]);
   const [sel, setSel] = useState(-1);
   const [dirty, setDirty] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [frame, setFrame] = useState('');
   const [picRef, pw] = useWidth();
   const imgRef = useRef(null), drag = useRef(null);
@@ -519,6 +524,22 @@ function Outline() {
     if (pts.length && pts.length < 3) { toast('An outline needs at least 3 points.'); return; }
     if (!pts.length && !confirm('Save with no outline (removes the saved one)?')) return;
     try { reset(await api('api/outline', { cam: ol.cam, poly: pts, frame })); toast('Outline saved'); } catch (e) { toast(e.message); }
+  }
+  async function checkAlign() {
+    setBusy(true);
+    try { reset(await api('api/outline/align', { cam: ol.cam })); toast('Alignment checked'); }
+    catch (e) { toast(e.message); }
+    finally { setBusy(false); }
+  }
+  async function reanchor() {
+    setBusy(true);
+    try {
+      const st = await api('api/outline/reanchor', { cam: ol.cam });
+      reset(st);
+      if (st.outline && st.outline.frame) setFrame(st.outline.frame);
+      toast('Re-anchored outline to current camera view');
+    } catch (e) { toast(e.message); }
+    finally { setBusy(false); }
   }
   const delKey = useRef(null);
   delKey.current = del;
@@ -570,6 +591,9 @@ function Outline() {
   if (err) return <><h2>Pen outline</h2><div className="card"><p className="err">Couldn't load: {err}</p></div></>;
   if (!ol) return <><h2>Pen outline</h2><p className="mut">Loading…</p></>;
   const P = pts.map(p => [p[0] * W, p[1] * H]);
+  const al = ol.alignment || null;
+  const AP = !dirty && al && (al.status === 'aligned' || al.status === 'ok') && al.poly && al.shift_pct >= 0.4
+    ? al.poly.map(p => [p[0] * W, p[1] * H]) : null;
   const idx = ol.frames.findIndex(f => f.file === frame);
   return <>
     <h2>Pen outline</h2>
@@ -578,14 +602,19 @@ function Outline() {
       <select value={frame} onChange={e => setFrame(e.target.value)}>{ol.frames.map(f => <option key={f.file} value={f.file}>{f.when}</option>)}</select>
       <button aria-label="Newer frame" disabled={idx <= 0} onClick={() => setFrame(ol.frames[idx - 1].file)}>›</button>
       <span className="mut">{dirty ? <span className="pill acc">Unsaved changes</span> : ol.outline ? `Saved ${at(ol.outline.saved)}` : <span className="err">No outline saved</span>}</span>
+      {al && al.status === 'ok' && <span className="pill ok">Aligned ({al.inliers || 0} matches)</span>}
+      {al && al.status === 'aligned' && <span className="pill acc">Auto-aligned · shifted {al.shift_pct}% ({al.inliers || 0} matches)</span>}
+      {al && al.status === 'lost' && <span className="pill bad">Alignment lost: {al.reason || 'camera moved'}</span>}
+      {al && al.status === 'no_ref' && <span className="pill bad">No reference frame — save outline again</span>}
     </div>
     <p className="mut" style={{ margin: '0 0 8px' }}>
-      He counts as inside when the bottom-centre of his box (his feet) is inside this outline. <b>Far and side walls:</b> click along where the wall meets the ground on the inside. <b>Near wall</b> (bottom of the picture, seen from outside): click along where it meets the ground on <i>your</i> side, so the whole board is inside the outline — when he is against it the board hides his feet and his box ends on its top edge. Drag a point to move it; drag a small dot between points to add one. Yellow dots: where his feet have been seen.
+      He counts as inside when the bottom-centre of his box (his feet) is inside this outline. <b>Far and side walls:</b> click along where the wall meets the ground on the inside. <b>Near wall</b> (bottom of the picture, seen from outside): click along where it meets the ground on <i>your</i> side, so the whole board is inside the outline — when he is against it the board hides his feet and his box ends on its top edge. Drag a point to move it; drag a small dot between points to add one. Yellow dots: where his feet have been seen.{AP && <> Dashed cyan: current auto-aligned outline.</>}
     </p>
     <div className="pic" ref={picRef}>
       {frame && <img ref={imgRef} src={`img?f=${enc(frame)}&w=1600`} alt="" draggable={false} />}
       <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" {...handlers}>
         {feet}
+        {AP && AP.length >= 3 && <polygon points={AP.map(p => p.join(',')).join(' ')} fill="none" stroke="#38bdf8" strokeWidth={2.5 * k} strokeDasharray={`${8 * k} ${5 * k}`} style={{ pointerEvents: 'none' }} />}
         {P.length >= 2 && <polygon className="ol" points={P.map(p => p.join(',')).join(' ')} />}
         {P.length >= 2 && P.map((p, i) => { const q = P[(i + 1) % P.length]; return <circle key={'m' + i} className="mid" data-m={i} cx={(p[0] + q[0]) / 2} cy={(p[1] + q[1]) / 2} r={6 * k} />; })}
         {P.map((p, i) => <circle key={'v' + i} className={'vx' + (i === sel ? ' selv' : '')} data-i={i} cx={p[0]} cy={p[1]} r={9 * k} />)}
@@ -593,6 +622,8 @@ function Outline() {
     </div>
     <div className="row" style={{ marginTop: 10 }}>
       <button className="pri" onClick={save}>Save outline</button>
+      {ol.outline && <button disabled={busy} onClick={checkAlign}>{busy ? 'Checking…' : 'Check alignment'}</button>}
+      {al && al.status === 'aligned' && <button disabled={busy} onClick={reanchor}>Re-anchor to current view</button>}
       <button disabled={!hist.length} onClick={undo}>Undo</button>
       <button disabled={sel < 0} onClick={del}>Delete point</button>
       {ol.suggestion && <button onClick={suggest}>Start from where he's been seen</button>}

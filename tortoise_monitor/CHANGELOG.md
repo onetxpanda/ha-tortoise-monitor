@@ -1,3 +1,9 @@
+## 4.1.0
+- Automatic yard-camera outline alignment (`app/align.py`): keeps a protected copy of the outline's reference frame in `/data`, periodically registers daytime live frames via SIFT + CLAHE + USAC_MAGSAC homography, and warps the saved pen polygon automatically whenever the camera tilts or shifts
+- Skips night/IR frames cleanly (holding the last verified daytime alignment) and applies strict geometric/inlier/visibility checks with 2-frame jump confirmation
+- Publishes `sensor.tortoise_outline_alignment` and `binary_sensor.tortoise_yard_camera_moved` over MQTT; if alignment is lost (camera moved too far, pen clipped, or 3 consecutive daytime match failures), suppresses false `outside_the_walls` alerts and raises the camera-moved problem sensor instead
+- Pen Outline UI shows live alignment status, overlays the auto-aligned polygon, and adds Check Alignment and Re-anchor to Current View actions
+
 ## 3.3.4
 - Add per-camera `exclude_zones` (JSON list of `[x1, y1, x2, y2]` percent rectangles and/or `[[x, y], ...]` percent polygons) for thermal spot sampling so occluded areas like the UV lamp fixture and hanging chain are automatically avoided (shifting to the nearest unobstructed shell pixel or marking `valid: false` if fully occluded)
 

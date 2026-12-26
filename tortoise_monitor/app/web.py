@@ -152,7 +152,8 @@ class Site:
         revs = rules.reviews(c); ctx = rules.context(revs, F.frames)
         feet = [tuple(round(v, 4) for v in rules.foot(b, x["size"])) for x in F.frames.values()
                 if x["cam"] == cam and not x["snap"] for lab, b, _ in [rules.final(x, revs.get(x["file"]), ctx)] if lab == "pos"]
-        return {"cam": cam, "camName": cam_name(cam), "outline": o, "frames": frames, "size": frames[0]["size"] if frames else None,
+        return {"cam": cam, "camName": cam_name(cam), "outline": o, "alignment": self.detection.aligner.get(cam, c),
+                "frames": frames, "size": frames[0]["size"] if frames else None,
                 "suggestion": [list(p) for p in hull(feet)] if len(feet) >= 3 else None, "feet": len(feet),
                 "feet_pts": feet[::max(1, len(feet) // 1500)]}
 
@@ -205,12 +206,14 @@ class Site:
         else:      # no frame kept: the size the detector saw
             d = c.execute("SELECT w, h FROM detections WHERE camera=? AND w IS NOT NULL ORDER BY ts DESC LIMIT 1", (cam,)).fetchone()
             size = [d["w"], d["h"]] if d else None
+        today_str = rules.local(time.time()).strftime("%Y-%m-%d")
+        hm_poly = (rules.effective_outline(cam, c) if day == today_str else rules.outline(cam, c)) if rules.outlined(cam) else None
         return {"cam": cam, "camName": cam_name(cam), "role": rules.role(cam), "days": day_list, "day": day,
                 "points": [[*(round(v, 4) for v in point(r)), round(r["ts"] - start), r["place"]] for r in rows],
                 "every": every, "seen_s": round(seen_s), "places": places,
                 "first": rows[0]["ts"] if rows else None, "last": rows[-1]["ts"] if rows else None,
                 "frame": {"file": fr["file"], "when": when(fr["ts"]), "same_day": start <= fr["ts"] < end} if fr else None,
-                "size": size, "outline": rules.outline(cam, c) if rules.outlined(cam) else None}
+                "size": size, "outline": hm_poly}
 
     def run_json(self, c, r, revs, datasets=None):
         d = dict(r); d.pop("items", None)
@@ -484,6 +487,7 @@ class Site:
             waiting = sum(1 for r in targets if r["camera"] == cam)
             cams[cam] = {"name": cam_name(cam), "role": rules.role(cam), "collected": n[0], "collected_24h": n[1], "newest": n[2],
                          "waiting_first_pass": waiting, "counts": k.get(cam, {}), "outline": db.kv_get(f"outline:{cam}", None, c) if rules.outlined(cam) else None,
+                         "alignment": self.detection.aligner.get(cam, c) if rules.outlined(cam) else None,
                          "model": db.kv_get(f"model:{cam}", None, c)}
         runs = [dict(r) for r in c.execute("SELECT id, camera, status, config, progress FROM runs WHERE status IN ('proposed','approved','running') ORDER BY id DESC")]
         for r in runs:
@@ -640,9 +644,29 @@ class Site:
             if poly and len(poly) < 3:
                 raise ValueError("an outline needs at least 3 points")
             c = db.connect()
-            db.kv_set(f"outline:{cam}", {"poly": poly, "saved": time.time(), "frame": body.get("frame")} if poly else None, c)
+            saved_obj = {"poly": poly, "saved": time.time(), "frame": body.get("frame")} if poly else None
+            db.kv_set(f"outline:{cam}", saved_obj, c)
             hist = db.kv_get("outline_history", [], c); hist.append({"cam": cam, "poly": poly, "at": time.time()})
             db.kv_set("outline_history", hist[-50:], c); c.commit()
+            self.detection.aligner.on_outline_saved(cam, saved_obj)
+            if saved_obj:
+                threading.Thread(target=lambda: (self.detection.aligner.check_cam(cam, force=True), self.detection.publish()), daemon=True).start()
+            else:
+                self.detection.publish()
+            return h.send(200, self.outline_state(cam))
+        if p == "/api/outline/align":
+            cam = body["cam"]
+            if not rules.outlined(cam):
+                raise ValueError("only the yard camera has an outline")
+            self.detection.aligner.check_cam(cam, force=True)
+            self.detection.publish()
+            return h.send(200, self.outline_state(cam))
+        if p == "/api/outline/reanchor":
+            cam = body["cam"]
+            if not rules.outlined(cam):
+                raise ValueError("only the yard camera has an outline")
+            self.detection.aligner.reanchor(cam)
+            self.detection.publish()
             return h.send(200, self.outline_state(cam))
         if p == "/api/activity":
             if not isinstance(body.get("events"), list):

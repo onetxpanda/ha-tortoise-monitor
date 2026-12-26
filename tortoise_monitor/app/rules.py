@@ -118,6 +118,12 @@ def outline(cam, c=None):
     return o["poly"] if o and len(o.get("poly") or []) >= 3 else None
 
 
+def effective_outline(cam, c=None):
+    """Auto-aligned pen polygon for live detection (or None if alignment is lost)."""
+    from . import align
+    return align.effective_poly(cam, c)
+
+
 def place(cam, box, size, poly):
     r = role(cam)
     if r == "house":
@@ -949,10 +955,17 @@ def default_config(cam):
 
 
 def protected_files(c):
-    """Frames that must never be deleted: everything you answered, and every
-    frame a training run used."""
+    """Frames that must never be deleted: everything you answered, every
+    frame a training run used, and saved pen-outline reference frames."""
     keep = {r["file"] for r in c.execute("SELECT file FROM reviews")}
     keep.update(r["file"] for r in c.execute("SELECT file FROM annotations"))
     for r in c.execute("SELECT items FROM runs WHERE items IS NOT NULL"):
         keep.update(json.loads(r["items"]))
+    for r in c.execute("SELECT value FROM kv WHERE key LIKE 'outline:%'"):
+        try:
+            o = json.loads(r["value"])
+            if isinstance(o, dict) and o.get("frame"):
+                keep.add(o["frame"])
+        except Exception:
+            pass
     return keep
