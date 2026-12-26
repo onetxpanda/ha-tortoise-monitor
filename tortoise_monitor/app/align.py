@@ -36,7 +36,8 @@ MIN_INLIERS = 12
 MIN_INLIER_RATIO = 0.20
 MIN_SPAN_X = 0.22
 MIN_SPAN_Y = 0.18
-ECC_MIN_CC = 0.42          # minimum gradient-edge ECC correlation to accept fallback
+ECC_MIN_CC = 0.32          # minimum gradient-edge ECC correlation to accept fallback
+ECC_MIN_PROMINENCE = 0.08  # correlation must drop by at least this when shifted ±14px (proves sharp structural lock)
 MAX_SHIFT_PCT = 25.0
 MAX_ROT_DEG = 20.0
 MIN_VISIBLE_FRAC = 0.85
@@ -204,6 +205,29 @@ def _grad_mag(bgr, w, h, sigma):
     return cv2.GaussianBlur(mag, (0, 0), sigma) if sigma > 0 else mag
 
 
+def _eval_cc(e1, e2, W_mat, mask):
+    import cv2
+    warped = cv2.warpPerspective(e2, W_mat, (e1.shape[1], e1.shape[0]), flags=cv2.INTER_LINEAR + cv2.WARP_INVERSE_MAP)
+    m = mask > 0
+    a = e1[m]
+    b = warped[m]
+    a = a - a.mean()
+    b = b - b.mean()
+    denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+    return float(np.dot(a, b) / denom) if denom > 1e-6 else 0.0
+
+
+def _ecc_prominence(e1, e2, W_mat, mask, delta=14.0):
+    c0 = _eval_cc(e1, e2, W_mat, mask)
+    offs = []
+    for dx, dy in ((delta, 0.0), (-delta, 0.0), (0.0, delta), (0.0, -delta)):
+        Wp = W_mat.copy()
+        Wp[0, 2] += dx
+        Wp[1, 2] += dy
+        offs.append(_eval_cc(e1, e2, Wp, mask))
+    return c0, c0 - max(offs)
+
+
 def _ecc_fallback(ref_bgr, cur_bgr, work_w, work_h):
     """Two-stage masked Gradient-Magnitude ECC (coarse Euclidean -> fine Homography)."""
     import cv2
@@ -216,7 +240,6 @@ def _ecc_fallback(ref_bgr, cur_bgr, work_w, work_h):
 
     e1c = _grad_mag(ref_bgr, cw, ch, 2.5)
     e2c = _grad_mag(cur_bgr, cw, ch, 2.5)
-    # Initial translation estimate via phase correlation on masked edges
     win = cv2.createHanningWindow((cw, ch), cv2.CV_32F)
     (dx, dy), resp = cv2.phaseCorrelate(e1c * (mask_c > 0) * win, e2c * (mask_c > 0) * win)
     inits = [np.eye(2, 3, dtype=np.float32)]
@@ -233,8 +256,8 @@ def _ecc_fallback(ref_bgr, cur_bgr, work_w, work_h):
                 best_cc, best_euc = float(cc), w_out
         except cv2.error:
             pass
-    if best_euc is None or best_cc < 0.25:
-        return None, max(0.0, best_cc)
+    if best_euc is None or best_cc < 0.20:
+        return None, max(0.0, best_cc), 0.0
 
     sx, sy = fw / cw, fh / ch
     w_hom = np.vstack([best_euc, [0.0, 0.0, 1.0]]).astype(np.float32)
@@ -251,15 +274,17 @@ def _ecc_fallback(ref_bgr, cur_bgr, work_w, work_h):
     except cv2.error:
         cc_f = best_cc
 
-    if float(cc_f) < ECC_MIN_CC:
-        return None, float(cc_f)
+    c0, prom = _ecc_prominence(e1f, e2f, w_hom, mask_f, delta=14.0)
+    cc_final = max(float(cc_f), c0)
+    if cc_final < ECC_MIN_CC or prom < ECC_MIN_PROMINENCE:
+        return None, cc_final, prom
 
     sx2, sy2 = work_w / fw, work_h / fh
     S2 = np.diag([sx2, sy2, 1.0]).astype(np.float32)
     S2inv = np.diag([1.0 / sx2, 1.0 / sy2, 1.0]).astype(np.float32)
     H = (S2 @ w_hom @ S2inv).astype(np.float64)
     H /= H[2, 2]
-    return H, float(cc_f)
+    return H, cc_final, prom
 
 
 def _validate_and_warp(H, ref_poly, work_w, work_h, meta):
@@ -390,17 +415,19 @@ def align_image(ref_bgr, cur_bgr, ref_poly):
             sift_reason = f"only {good_n} feature matches"
 
     # Stage 2: Masked Gradient-Magnitude ECC fallback (cross-season / opposite shadows)
-    H_ecc, cc = _ecc_fallback(ref_bgr, cur_bgr, work_w, work_h)
+    H_ecc, cc, prom = _ecc_fallback(ref_bgr, cur_bgr, work_w, work_h)
     ms = round((time.time() - t0) * 1000, 1)
     if H_ecc is not None:
-        meta = {"method": "ecc", "inliers": inl_n, "good": good_n, "ecc_cc": round(cc, 3), "ms": ms}
+        meta = {"method": "ecc", "inliers": inl_n, "good": good_n, "ecc_cc": round(cc, 3),
+                "ecc_prom": round(prom, 3), "ms": ms}
         res = _validate_and_warp(H_ecc, ref_poly, work_w, work_h, meta)
         if res["ok"] or res["moved_too_far"]:
             return res
         return res
 
     return {"ok": False, "moved_too_far": False, "method": "none", "inliers": inl_n, "good": good_n,
-            "ecc_cc": round(cc, 3), "ms": ms, "reason": f"{sift_reason}; edge cc={cc:.2f}"}
+            "ecc_cc": round(cc, 3), "ecc_prom": round(prom, 3), "ms": ms,
+            "reason": f"{sift_reason}; edge cc={cc:.2f} (prom={prom:.2f})"}
 
 
 def _poly_diff_pct(a, b):
@@ -584,6 +611,7 @@ class OutlineAligner:
                 "inliers": res.get("inliers", 0),
                 "good": res.get("good", 0),
                 "ecc_cc": res.get("ecc_cc"),
+                "ecc_prom": res.get("ecc_prom"),
                 "ms": res["ms"],
                 "checked_at": now,
                 "aligned_at": now,
@@ -625,6 +653,7 @@ class OutlineAligner:
                 "inliers": res.get("inliers", 0),
                 "good": res.get("good", 0),
                 "ecc_cc": res.get("ecc_cc"),
+                "ecc_prom": res.get("ecc_prom"),
                 "ms": res.get("ms"),
                 "checked_at": now,
                 "aligned_at": prev.get("aligned_at"),
